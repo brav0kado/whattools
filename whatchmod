@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+"""
+whatchmod - file permissions: octal and symbolic both ways, special bits, umask, and what each mode lets people do.
+
+  whatchmod 755                 octal to rwxr-xr-x and the chmod symbolic form, with notes
+  whatchmod 4755 2775 1777      several at once
+  whatchmod d2775               d before the octal: a directory (what r, w and x mean there differ)
+  whatchmod -rwsr-xr-x          an ls -l or stat -c %A string to octal (S, T, + and . too)
+  whatchmod u=rwx,g=rx,o=       a chmod symbolic mode to octal
+  whatchmod g+s,o-rwx 755       apply a chmod mode to a current mode, exactly as GNU chmod does
+  whatchmod a+X d644            a d (or an ls string, drwxr-xr-x) marks the current mode as a directory
+  whatchmod o-r ~/.ssh/id_rsa   or give a file: its current mode and type are read
+  whatchmod /usr/bin/passwd     a file's mode, owner, ACL, capabilities, mount and your access
+  whatchmod umask 027           what new files and directories get under a umask (no value: yours)
+  whatchmod find [MODE]         find commands for setuid, setgid, world-writable ... or for MODE
+  whatchmod ssh key             search common modes and where they belong (all words must appear)
+  whatchmod --selftest          run the built-in checks
+
+Raw st_mode values work too: 0x81ed (stat -c %f), 100755 (octal) or 33261 (Python os.stat).
+
+Applying a mode follows GNU chmod: with no u, g, o or a (chmod +x), your umask limits
+the change; X adds execute only to directories and files that already have one; on a
+directory, setuid and setgid survive unless the mode names them (g-s, or 5 octal
+digits such as 00755). With no current mode, 0000 is assumed and the output says so.
+
+Piped output is TSV: kind (mode, umask, find, common), input, octal, ls string,
+chmod symbolic form, notes. NO_COLOR is honoured.
+Exit status: 0 found, 1 no match, 2 bad input.
+"""
+import os
+import re
+import shutil
+import stat
+import sys
+import textwrap
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+
+ALL = 0o7777
+SUID, SGID, STICKY = 0o4000, 0o2000, 0o1000
+WHO = {"u": SUID | 0o700, "g": SGID | 0o070, "o": STICKY | 0o007, "a": ALL}
+PERM = {"r": 0o444, "w": 0o222, "x": 0o111, "s": SUID | SGID, "t": STICKY}
+ORDINARY, COPY, X_IF_ANY = 0, 1, 2
+
+# ls type letter -> (name, S_IFMT bits)
+TYPES = {"-": ("file", stat.S_IFREG), "d": ("directory", stat.S_IFDIR), "l": ("symlink", stat.S_IFLNK),
+         "c": ("character device", stat.S_IFCHR), "b": ("block device", stat.S_IFBLK),
+         "p": ("FIFO", stat.S_IFIFO), "s": ("socket", stat.S_IFSOCK)}
+FMT_TO_TYPE = {v[1]: k for k, v in TYPES.items()}
+
+LS_RE = re.compile(r"([-dlcbps])?([r-][w-][xsS-][r-][w-][xsS-][r-][w-][xtT-])([.+@])?")
+OCTAL_RE = re.compile(r"(?:0o)?(0*[0-7]{1,4})", re.I)
+SYM_RE = re.compile(r"[ugoa]*[-+=][-+=rwxXstugo]*(?:,[ugoa]*[-+=][-+=rwxXstugo]*)*")
+
+# (octal, where, note). Paths and owners are Debian/Ubuntu unless the note says otherwise.
+COMMON = [
+    ("0600", "~/.ssh/id_* private SSH key",
+     "ssh refuses a key that group or other can read (UNPROTECTED PRIVATE KEY FILE). 0400 also works."),
+    ("0400", "AWS .pem key, read-only secrets",
+     "Owner read only. ssh accepts it; tools that rewrite the file in place need 0600."),
+    ("0700", "~/.ssh directory, /root",
+     "sshd StrictModes refuses keys if ~/.ssh or the home directory is writable by group or other."),
+    ("0644", "~/.ssh/authorized_keys, ~/.ssh/*.pub, /etc/passwd",
+     "Readable by all is fine; writable by group or other is not. A writable /etc/passwd is root: add "
+     "a line with UID 0 and a hash from openssl passwd."),
+    ("0640", "/etc/shadow (root:shadow), /var/log/auth.log (root:adm)",
+     "Members of shadow read every hash; members of adm read the auth and system logs. RHEL and Fedora "
+     "ship /etc/shadow as 0000: only root, through CAP_DAC_OVERRIDE."),
+    ("0440", "/etc/sudoers, /etc/sudoers.d/*",
+     "sudo refuses a sudoers file writable by anyone but root. Edit with visudo, which checks syntax."),
+    ("1777", "/tmp, /var/tmp, /dev/shm",
+     "World-writable with sticky: anyone creates files, only owners delete or rename them."),
+    ("4755", "/usr/bin/passwd, su, sudo, mount, umount",
+     "Setuid root by design. Compare a box's setuid list against a clean install of the same distro: the "
+     "extra ones are the leads (whatsuid)."),
+    ("2755", "/usr/bin/crontab (root:crontab), /usr/bin/wall (root:tty)",
+     "Setgid binaries: they run with the file's group, which is what an exploit of them gets."),
+    ("0750", "home directories on Ubuntu 21.04 and later",
+     "Owner full, group read and enter, other nothing. Older releases used 0755: every user could read "
+     "every home."),
+    ("0755", "/usr/bin binaries, most directories",
+     "Owner writes, everyone reads and runs. Normal for programs and directories."),
+    ("2775", "shared group project directories",
+     "Setgid directory: new files get the directory's group, so the team can share them."),
+    ("0660", "/var/run/docker.sock (root:docker), /dev/kvm (root:kvm)",
+     "Group access to the docker socket is root: docker run -v /:/host gives the host's filesystem."),
+    ("0600", "~/.aws/credentials, ~/.netrc, ~/.pgpass, .env files, user crontabs",
+     "Secrets: owner only. libpq ignores a .pgpass that group or other can read."),
+    ("0640", "wp-config.php, application config with DB passwords",
+     "Owned by the deploy user, group of the web server, nothing for other. A readable config from a "
+     "local shell or a file read bug is the DB password."),
+    ("0666", "/dev/null, /dev/zero, /dev/tty, /dev/random",
+     "Character devices everyone may use. 0666 on a regular file is a finding."),
+    ("0777", "symlinks (lrwxrwxrwx)",
+     "Linux ignores a symlink's own mode: access is checked on the target."),
+]
+
+
+def die(msg):
+    print(f"whatchmod: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def safe(s, n=80):
+    """Echoed input never puts control characters on the terminal."""
+    s = "".join(c if c.isprintable() else "?" for c in str(s))
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def col(s, c):
+    return f"\033[{c}m{s}\033[0m" if COLOR else s
+
+
+def current_umask():
+    u = os.umask(0o022)
+    os.umask(u)
+    return u
+
+
+# ---------- parsing ----------
+def parse_mode(word):
+    """(perm bits, type letter or None, how it was read) for a mode word, or None."""
+    m = OCTAL_RE.fullmatch(word)
+    if m:
+        return int(m.group(1), 8), None, None
+    if word[:1] in "dD" and OCTAL_RE.fullmatch(word[1:]):
+        return int(OCTAL_RE.fullmatch(word[1:]).group(1), 8), "d", None
+    m = LS_RE.fullmatch(word)
+    if m:
+        return ls_to_perm(m.group(2)), m.group(1), m.group(3)
+    raw = None
+    if re.fullmatch(r"0x[0-9a-f]{1,6}", word, re.I):
+        raw, how = int(word, 16), "raw st_mode, hex"
+    elif re.fullmatch(r"0*[0-7]{5,6}", word) and stat.S_IFMT(int(word, 8)) in FMT_TO_TYPE:
+        raw, how = int(word, 8), "raw st_mode, octal"
+    elif re.fullmatch(r"\d{4,6}", word) and int(word) > ALL:
+        raw, how = int(word), "raw st_mode, decimal"
+    if raw is not None and stat.S_IFMT(raw) in FMT_TO_TYPE and raw < 0o200000:
+        return stat.S_IMODE(raw), FMT_TO_TYPE[stat.S_IFMT(raw)], how
+    return None
+
+
+def ls_to_perm(s):
+    p = 0
+    for i, c in enumerate(s):
+        bit = 1 << (8 - i)
+        if c in "rwxst":
+            p |= bit
+        if c in "sStT":
+            p |= (SUID, SGID, STICKY)[i // 3]
+    return p
+
+
+def compile_mode(spec):
+    """GNU chmod's mode_compile: a list of (op, flag, affected, value, mentioned), or None."""
+    if spec[:1].isdigit():
+        if not re.fullmatch(r"[0-7]+", spec) or int(spec, 8) > ALL:
+            return None
+        v = int(spec, 8)
+        mentioned = (v & (SUID | SGID)) | STICKY | 0o777 if len(spec) < 5 else ALL
+        return [("=", ORDINARY, ALL, v, mentioned)]
+    changes, i, n = [], 0, len(spec)
+    while True:
+        affected = 0
+        while i < n and spec[i] in WHO:
+            affected |= WHO[spec[i]]
+            i += 1
+        if i >= n or spec[i] not in "=+-":
+            return None
+        while i < n and spec[i] in "=+-":
+            op = spec[i]
+            i += 1
+            if i < n and spec[i] in "ugo":
+                value, flag = {"u": 0o700, "g": 0o070, "o": 0o007}[spec[i]], COPY
+                i += 1
+            else:
+                value, flag = 0, ORDINARY
+                while i < n and spec[i] in "rwxXst":
+                    if spec[i] == "X":
+                        flag = X_IF_ANY
+                    else:
+                        value |= PERM[spec[i]]
+                    i += 1
+            changes.append((op, flag, affected, value, affected & value if affected else value))
+        if i < n and spec[i] == ",":
+            i += 1
+            continue
+        return changes if i == n else None
+
+
+def adjust(old, isdir, umask, changes):
+    """GNU chmod's mode_adjust: the new permission bits."""
+    new = old & ALL
+    for op, flag, affected, value, mentioned in changes:
+        omit = (SUID | SGID if isdir else 0) & ~mentioned
+        if flag == COPY:
+            value &= new
+            value |= ((0o444 if value & 0o444 else 0) | (0o222 if value & 0o222 else 0)
+                      | (0o111 if value & 0o111 else 0))
+        elif flag == X_IF_ANY and (new & 0o111 or isdir):
+            value |= 0o111
+        value &= (affected if affected else ~umask) & ~omit
+        if op == "=":
+            preserved = (~affected if affected else 0) | omit
+            new = (new & preserved) | value
+        elif op == "+":
+            new |= value
+        else:
+            new &= ~value
+    return new & ALL
+
+
+# ---------- describing ----------
+def ls_string(perm, t):
+    return stat.filemode(TYPES[t or "-"][1] | perm)
+
+
+def symbolic(perm):
+    """chmod symbolic form that sets exactly perm on a file: u=rwxs,go=rx."""
+    parts = []
+    for i, who in enumerate("ugo"):
+        bits = (perm >> (6 - 3 * i)) & 7
+        s = "".join(c for c, b in zip("rwx", (4, 2, 1)) if bits & b)
+        s += "s" if (who == "u" and perm & SUID) or (who == "g" and perm & SGID) else ""
+        s += "t" if who == "o" and perm & STICKY else ""
+        parts.append(s)
+    groups = []
+    for who, s in zip("ugo", parts):
+        for g in groups:
+            if g[1] == s:
+                g[0] += who
+                break
+        else:
+            groups.append([who, s])
+    return ",".join(("a" if w == "ugo" else w) + "=" + s for w, s in groups)
+
+
+def class_words(bits, isdir):
+    r, w, x = bits & 4, bits & 2, bits & 1
+    if isdir:
+        if not bits:
+            return "nothing"
+        if not x:
+            return ("list names only (no x: cannot enter or open)" if r else "") + \
+                   ("; " if r and w else "") + ("w does nothing without x" if w else "")
+        out = (["list"] if r else []) + (["add, delete and rename entries"] if w else [])
+        return ", ".join(out + ["enter and open by name"])
+    out = (["read"] if r else []) + (["write"] if w else [])
+    if x:
+        out.append("run" if r else "run (binaries only: a script also needs r)")
+    return ", ".join(out) or "nothing"
+
+
+def notes(perm, t):
+    """What a mode means beyond the three classes, most important first."""
+    isdir = t == "d"
+    u, g, o = (perm >> 6) & 7, (perm >> 3) & 7, perm & 7
+    out = []
+    if t == "l":
+        out.append("Symlink: Linux ignores a link's own mode, access is checked on the target "
+                   "(whatchmod follows the link when given a path).")
+        return out
+    if perm & SUID:
+        if isdir:
+            out.append("Setuid on a directory: ignored by Linux (some BSDs use it to pass on the owner).")
+        elif u & 1:
+            out.append("Setuid: runs with the file owner's user ID, so a root-owned one is a privilege "
+                       "boundary: check what it can be made to do (whatsuid NAME). Linux ignores setuid "
+                       "on scripts (#!) and on nosuid mounts.")
+        else:
+            out.append("Setuid without owner execute (capital S): no effect, usually a mistake.")
+    if perm & SGID:
+        if isdir:
+            out.append("Setgid directory: new files take the directory's group and new subdirectories "
+                       "inherit setgid. GNU chmod 755 keeps it on a directory; clear it with g-s or five "
+                       "octal digits (00755).")
+        elif g & 1:
+            out.append("Setgid: runs with the file's group (shadow, tty, crontab ...): an exploit gets that "
+                       "group's access, such as reading /etc/shadow.")
+        else:
+            out.append("Setgid without group execute (capital S): old Linux used this to mark mandatory "
+                       "locking (removed in 5.15). No privileges.")
+    if perm & STICKY:
+        if isdir:
+            out.append("Sticky directory: only an entry's owner, the directory's owner or root can delete "
+                       "or rename it. Linux also refuses to follow other users' symlinks here "
+                       "(fs.protected_symlinks), which blocks the classic /tmp symlink race.")
+        else:
+            out.append("Sticky bit on a file: ignored by Linux.")
+    if (perm & (SUID | SGID)) and not isdir and (g | o) & 2:
+        out.append("Writable by others and setuid or setgid: a write by a user without CAP_FSETID makes "
+                   "the kernel clear the setuid bit, so it is not a free shell, but it is a finding.")
+    if o & 2:
+        if isdir and not perm & STICKY:
+            out.append("World-writable directory without sticky: anyone can delete, rename or replace any "
+                       "entry. If root or a service reads or runs files from here, that is a way in.")
+        elif not isdir:
+            out.append("World-writable: anyone can change it. If root, cron, a service or a login script "
+                       "runs or reads it, that is privilege escalation.")
+    if g & 2 and not (o & 2):
+        out.append("Group-writable: every member of the group can " + ("add, delete and rename entries"
+                   if isdir else "change it") + " (getent group NAME lists them).")
+    if (g | o) & ~u & 7 or o & ~g & 7:
+        out.append("A class gets less than a later one. Linux checks one class only: the owner's bits if "
+                   "you own the file, else the group's if you are in it, else other's. So the "
+                   + ("owner" if (g | o) & ~u & 7 else "group") + " is denied what others get: a "
+                   "deliberate deny or a mistake (the owner can still chmod).")
+    return out
+
+
+def block(perm, t, flag=None):
+    """One mode: (header, class lines, notes) and the TSV row tail."""
+    isdir = t == "d"
+    octal, ls, sym = f"{perm:04o}", ls_string(perm, t), symbolic(perm)
+    lines = []
+    for i, name in enumerate(("owner", "group", "other")):
+        bits = (perm >> (6 - 3 * i)) & 7
+        trip = ls[1 + 3 * i:4 + 3 * i]
+        lines.append((name, trip, class_words(bits, isdir)))
+    ns = notes(perm, t)
+    if flag == "+":
+        ns.append("+ after the mode: the file has ACL entries (getfacl). The group triplet shown is the "
+                  "ACL mask, the most any named user or group gets, not the owning group's rights.")
+    elif flag == ".":
+        ns.append(". after the mode: an SELinux context (ls -Z), which can deny what the mode allows.")
+    elif flag == "@":
+        ns.append("@ after the mode: macOS extended attributes (ls -l@).")
+    return octal, ls, sym, lines, ns
+
+
+# ---------- commands ----------
+def mode_rows(word):
+    """Lookup of one mode word or path: (tsv row, display) or None if it is neither."""
+    parsed = parse_mode(word)
+    if parsed:
+        perm, t, extra = parsed
+        flag = extra if extra in ("+", ".", "@") else None
+        octal, ls, sym, lines, ns = block(perm, t, flag)
+        head = [] if extra in (None, "+", ".", "@") else [f"read as {extra}"]
+        if t and t not in "-d":
+            head.append(TYPES[t][0])
+        return ("mode", word, octal, ls, sym, " ".join(ns)), (octal, ls, sym, head, lines, ns)
+    if "/" in word or os.path.lexists(word):
+        return path_rows(word)
+    return None
+
+
+def mount_opts(path):
+    """Mount options of the filesystem holding path, from /proc/self/mountinfo."""
+    best, opts = "", ""
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                p = line.split()
+                if len(p) < 6:
+                    continue
+                mnt = p[4].replace("\\040", " ")
+                if (path == mnt or path.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best):
+                    best, opts = mnt, p[5]
+    except OSError:
+        pass
+    return opts.split(",")
+
+
+def owner_names(st):
+    try:
+        import pwd
+        user = pwd.getpwuid(st.st_uid).pw_name
+    except (ImportError, KeyError):
+        user = str(st.st_uid)
+    try:
+        import grp
+        group = grp.getgrgid(st.st_gid).gr_name
+    except (ImportError, KeyError):
+        group = str(st.st_gid)
+    return user, group
+
+
+def path_rows(path):
+    try:
+        lst = os.lstat(path)
+        st = os.stat(path)
+    except OSError as e:
+        die(f"{safe(path)}: {e.strerror}")
+    perm, t = stat.S_IMODE(st.st_mode), FMT_TO_TYPE.get(stat.S_IFMT(st.st_mode), "-")
+    user, group = owner_names(st)
+    real = os.path.realpath(path)
+    acl = False
+    caps = False
+    try:
+        names = os.listxattr(path)
+        acl = "system.posix_acl_access" in names
+        caps = "security.capability" in names
+    except (OSError, AttributeError):
+        pass
+    octal, ls, sym, lines, ns = block(perm, t, "+" if acl else None)
+    if acl:
+        ls += "+"
+    extra = []
+    if caps:
+        extra.append(f"File capabilities set: getcap {real} shows them (whatsuid explains them).")
+    if perm & (SUID | SGID) and t == "-":
+        opts = mount_opts(real)
+        if "nosuid" in opts:
+            extra.append("Its filesystem is mounted nosuid: setuid and setgid do nothing here.")
+    parent = os.path.dirname(real) or "/"
+    pst = None
+    try:
+        pst = os.stat(parent)
+        if pst.st_mode & 0o002 and not pst.st_mode & STICKY:
+            extra.append(f"Its directory {parent} is world-writable without sticky: anyone can replace it.")
+    except OSError:
+        pass
+    can = [w for w, m in (("read", os.R_OK), ("write", os.W_OK), ("run" if t != "d" else "enter", os.X_OK))
+           if os.access(path, m)]
+    if os.access(parent, os.W_OK | os.X_OK) and not (pst and pst.st_mode & STICKY and lst.st_uid != os.getuid()):
+        can.append("replace (its directory is writable by you)")
+    me = f"You ({os.getuid()}) can: {', '.join(can) if can else 'nothing'}."
+    if os.getuid() == 0:
+        me = "You are root: the mode does not limit you (except execute, which needs one x bit)."
+    head = [f"{user}:{group}"] + ([f"symlink to {safe(real, 200)}"] if stat.S_ISLNK(lst.st_mode) else [])
+    if t not in "-d":
+        head.append(TYPES[t][0])
+    ns = extra + ns + [me]
+    return ("mode", path, octal, ls, sym, " ".join(ns)), (octal, ls, sym, head, lines, ns)
+
+
+def apply_cmd(args):
+    spec = args[0]
+    changes = compile_mode(spec)
+    if changes is None:
+        die(f"not a chmod mode: {safe(spec)}")
+    if len(args) > 2:
+        die("one current mode or file after the chmod mode (try --help)")
+    base_note = None
+    if len(args) == 2:
+        parsed = parse_mode(args[1])
+        if parsed:
+            old, t, _ = parsed
+        elif "/" in args[1] or os.path.lexists(args[1]):
+            try:
+                st = os.stat(args[1])
+            except OSError as e:
+                die(f"{safe(args[1])}: {e.strerror}")
+            old, t = stat.S_IMODE(st.st_mode), FMT_TO_TYPE.get(stat.S_IFMT(st.st_mode), "-")
+        else:
+            die(f"not a mode or a file: {safe(args[1])}")
+    else:
+        old, t = 0, None
+    isdir = t == "d"
+    umask = current_umask()
+    new = adjust(old, isdir, umask, changes)
+    if len(args) == 1 and adjust(ALL, isdir, umask, changes) != new:
+        base_note = "No current mode given, so this starts from 0000: add one (whatchmod MODE 644 or a file)."
+    naive = adjust(old, isdir, 0, changes)
+    octal, ls, sym, lines, ns = block(new, t)
+    head = [f"chmod {safe(spec)}: {old:04o} -> {octal}" + (" (directory)" if isdir else "")]
+    pre = []
+    if base_note:
+        pre.append(base_note)
+    if naive != new:
+        pre.append(f"Your umask {umask:03o} limited this: with no u, g, o or a, chmod leaves out the bits the "
+                   f"umask removes ({naive:04o} without it). GNU chmod warns about this. Say a+ to mean all.")
+    ns = pre + ns
+    row = ("mode", " ".join(args), octal, ls, sym, " ".join(ns))
+    return emit([(row, (octal, ls, sym, head, lines, ns))])
+
+
+def umask_cmd(args):
+    if len(args) > 1:
+        die("one umask value (try --help)")
+    if args:
+        if not re.fullmatch(r"0*[0-7]{1,3}", args[0]):
+            die(f"not a umask (octal, up to 0777): {safe(args[0])}")
+        u = int(args[0], 8)
+    else:
+        u = current_umask()
+    f, d = 0o666 & ~u, 0o777 & ~u
+    note = ("Programs ask for 0666 (files) or 0777 (directories, and files meant to run) and the umask "
+            "removes bits; it never adds any. A default ACL on the parent directory replaces the umask "
+            "for new entries. Common values: 022 (others read), 002 (user private groups), 027 (group read, "
+            "others nothing), 077 (private). Set it in the shell, login.defs or pam_umask, or UMask= for "
+            "a systemd service.")
+    rows = [(("umask", f"{u:03o} file", f"{f:04o}", ls_string(f, "-"), symbolic(f), note), None),
+            (("umask", f"{u:03o} directory", f"{d:04o}", ls_string(d, "d"), symbolic(d), note), None)]
+    if not TTY:
+        tsv([r for r, _ in rows])
+        return 0
+    print(f"{col('umask ' + format(u, '03o'), '1')}" + ("" if args else col("  (yours)", "2")))
+    print(f"  new files        {col(format(f, '04o'), '1;32')}  {ls_string(f, '-')}  {col(symbolic(f), '2')}")
+    print(f"  new directories  {col(format(d, '04o'), '1;32')}  {ls_string(d, 'd')}  {col(symbolic(d), '2')}")
+    print(wrap(note, 2))
+    return 0
+
+
+FINDS = [
+    ("setuid files", "find / -perm -4000 -type f 2>/dev/null"),
+    ("setgid files", "find / -perm -2000 -type f 2>/dev/null"),
+    ("setuid or setgid, with owner and mode", "find / -perm /6000 -type f -exec ls -ld {} + 2>/dev/null"),
+    ("world-writable files", "find / \\( -path /proc -o -path /sys -o -path /dev -o -path /run \\) -prune "
+                             "-o -type f -perm -o+w -print 2>/dev/null"),
+    ("world-writable directories without sticky", "find / \\( -path /proc -o -path /sys \\) -prune -o -type d "
+                                                  "-perm -o+w ! -perm -1000 -print 2>/dev/null"),
+    ("files you can write but do not own", "find / \\( -path /proc -o -path /sys -o -path /dev -o -path /run "
+                                           "\\) -prune -o -type f -writable ! -user \"$(id -un)\" -print "
+                                           "2>/dev/null"),
+    ("files with no owner or group (deleted accounts)", "find / \\( -path /proc -o -path /sys \\) -prune -o "
+                                                        "\\( -nouser -o -nogroup \\) -print 2>/dev/null"),
+    ("file capabilities (whatsuid reads this)", "getcap -r / 2>/dev/null"),
+]
+FIND_NOTE = ("-perm 644 matches exactly 644, -perm -644 matches files with all of those bits (more is fine), "
+             "-perm /644 matches files with any of them. The old -perm +644 is gone from GNU find. "
+             "-writable asks the kernel, so it counts group membership and ACLs.")
+
+
+def find_cmd(args):
+    if len(args) > 1:
+        die("one mode after find (try --help)")
+    if args:
+        parsed = parse_mode(args[0])
+        if not parsed:
+            changes = compile_mode(args[0])
+            if changes is None:
+                die(f"not a mode: {safe(args[0])}")
+            parsed = (adjust(0, False, 0, changes), None, None)
+        p = f"{parsed[0]:04o}" if parsed[0] > 0o777 else f"{parsed[0]:03o}"
+        finds = [(f"exactly {p}", f"find / -perm {p} 2>/dev/null"),
+                 (f"at least {p} (all of these bits)", f"find / -perm -{p} 2>/dev/null"),
+                 (f"any bit of {p}", f"find / -perm /{p} 2>/dev/null")]
+    else:
+        finds = FINDS
+    if not TTY:
+        tsv([("find", label, "", "", cmd, FIND_NOTE) for label, cmd in finds])
+        return 0
+    for label, cmd in finds:
+        print(col("# " + label, "2"))
+        print(cmd)
+    print(col(wrap("# " + FIND_NOTE, 0), "2"))
+    return 0
+
+
+def search(words):
+    words = [w.lower() for w in words]
+    hits = []
+    for octal, where, note in COMMON:
+        text = " ".join((octal, where, note)).lower()
+        if all(w in text for w in words):
+            perm = int(octal, 8)
+            t = "l" if where.startswith("symlink") else None
+            hits.append((("common", where, octal, ls_string(perm, t), symbolic(perm), note),
+                         (octal, ls_string(perm, t), symbolic(perm), [where], None, [note])))
+    return hits
+
+
+# ---------- output ----------
+def width():
+    return max(60, min(shutil.get_terminal_size((100, 24)).columns, 120))
+
+
+def wrap(text, indent):
+    return textwrap.fill(text, width=width(), initial_indent=" " * indent,
+                         subsequent_indent=" " * indent, break_on_hyphens=False)
+
+
+def tsv(rows):
+    for r in rows:
+        print("\t".join(safe(x, 4000) for x in r))
+
+
+def emit(items):
+    if not items:
+        return 1
+    if not TTY:
+        tsv([r for r, _ in items])
+        return 0
+    for i, (_, (octal, ls, sym, head, lines, ns)) in enumerate(items):
+        if i:
+            print()
+        print(f"{col(octal, '1;32')}  {col(ls, '1')}  {col(sym, '2')}"
+              + ("  " + col("  ".join(safe(h, 200) for h in head), "36") if head else ""))
+        for name, trip, words in lines or []:
+            print(f"  {name}  {col(trip, '32')}  {words}")
+        for n in ns:
+            print(textwrap.fill(safe(n, 4000), width=width(), initial_indent="  - ", subsequent_indent="    ",
+                                break_on_hyphens=False))
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--selftest"]:
+        return selftest()
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    first = args[0].lower()
+    if first == "umask":
+        return umask_cmd(args[1:])
+    if first == "find":
+        return find_cmd(args[1:])
+    if not parse_mode(args[0]) and SYM_RE.fullmatch(args[0]):
+        return apply_cmd(args)
+    for a in args[1:]:
+        if not parse_mode(a) and SYM_RE.fullmatch(a):
+            die(f"put the chmod mode first, like chmod: whatchmod {safe(a)} {safe(args[0])}")
+    items, unknown = [], []
+    for a in args:
+        r = mode_rows(a)
+        if r:
+            items.append(r)
+        else:
+            unknown.append(a)
+    if not unknown:
+        return emit(items)
+    if items:
+        die(f"not a mode or a file: {safe(unknown[0])}")
+    for a in args:
+        if a.startswith("-"):
+            die(f"unknown option {safe(a)} (try --help)")
+    hits = search(args)
+    if not hits:
+        print(f"whatchmod: no match for {safe(' '.join(args))}", file=sys.stderr)
+        return 1
+    return emit(hits)
+
+
+def selftest():
+    import subprocess
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="whatchmod-")
+    f = os.path.join(tmp, "f")
+    with open(f, "w"):
+        pass
+    os.chmod(f, 0o4750)
+    evil = os.path.join(tmp, "e\x1b]0;x\x07\x1b[31m")
+    os.mkdir(evil, 0o777)
+    os.chmod(evil, 0o777)
+    with open(os.path.join(evil, "f"), "w"):
+        pass
+    d = os.path.join(tmp, "d")
+    os.mkdir(d)
+    os.chmod(d, 0o2775)
+    cases = [  # (args, exit, expected stdout: substring, or a function of stdout)
+        (["755"], 0, "mode\t755\t0755\t-rwxr-xr-x\tu=rwx,go=rx\t"),
+        (["0o644"], 0, "\t0644\t-rw-r--r--\tu=rw,go=r\t"),
+        (["4755"], 0, "\t4755\t-rwsr-xr-x\tu=rwxs,go=rx\tSetuid: runs with the file owner"),
+        (["4655"], 0, "\t-rwSr-xr-x\tu=rws,go=rx\tSetuid without owner execute"),
+        (["1777"], 0, "\t-rwxrwxrwt\tug=rwx,o=rwxt\t"),
+        (["0"], 0, "\t0000\t----------\ta=\t"),
+        (["7777"], 0, "\t7777\t-rwsrwsrwt\tug=rwxs,o=rwxt\t"),
+        (["drwxrwxrwt"], 0, "\t1777\tdrwxrwxrwt\tug=rwx,o=rwxt\tSticky directory"),
+        (["drwxrwxrwx"], 0, "World-writable directory without sticky"),
+        (["-rwsr-xr-x"], 0, "mode\t-rwsr-xr-x\t4755\t"),
+        (["rwxr-s---"], 0, "\t2750\t"),
+        (["-rw-r-----+"], 0, "\t0640\t-rw-r-----\tu=rw,g=r,o=\t+ after the mode"),
+        (["drwxr-sr-x"], 0, "Setgid directory"),
+        (["d2775"], 0, "mode\td2775\t2775\tdrwxrwsr-x\tu=rwx,g=rwxs,o=rx\tSetgid directory"),
+        (["a+X", "d644"], 0, "\t0755\tdrwxr-xr-x\t"),
+        (["0x81ed"], 0, "\t0755\t-rwxr-xr-x\t"),
+        (["33261"], 0, "\t0755\t-rwxr-xr-x\t"),
+        (["40755"], 0, "\t0755\tdrwxr-xr-x\t"),
+        (["120777"], 0, "\t0777\tlrwxrwxrwx\t"),
+        (["0604"], 0, "group is denied what others get"),
+        (["0477"], 0, "owner is denied what others get"),
+        (["666"], 0, "World-writable: anyone can change it"),
+        (["644"], 0, lambda out: "World-writable" not in out and "Group-writable" not in out),
+        (["755", "600"], 0, lambda out: out.count("\n") == 2 and "\t0600\t" in out),
+        (["8"], 1, ""),
+        (["77777"], 1, ""),
+        (["u=rwx,g=rx,o="], 0, "mode\tu=rwx,g=rx,o=\t0750\t"),
+        (["u=rwx,g=rx,o="], 0, lambda out: "starts from 0000" not in out),
+        (["u+x"], 0, "\t0100\t---x------\tu=x,go=\tNo current mode given"),
+        (["g+s,o-rwx", "755"], 0, "\t2750\t-rwxr-s---\t"),
+        (["+w", "444"], 0, "\t0644\t"),
+        (["+w", "444"], 0, "Your umask 022 limited this"),
+        (["a+w", "444"], 0, lambda out: "\t0666\t" in out and "umask" not in out),
+        (["go=u-w", "750"], 0, "\t0755\t"),
+        (["a+X", "644"], 0, "\t0644\t"),
+        (["a+X", "drw-r--r--"], 0, "\t0755\tdrwxr-xr-x\t"),
+        (["a+X", "744"], 0, "\t0755\t"),
+        (["755", "drwxr-sr-x"], 0, "mode\tdrwxr-sr-x\t2755\tdrwxr-sr-x\t"),  # two lookups, not an apply
+        (["=", "777"], 0, "\t0000\t"),  # GNU: = with no who clears everything
+        (["=r", "777"], 0, "\t0444\t"),
+        (["u=rw,g-s", "drwxr-sr-x"], 0, "\t0655\tdrw-r-xr-x\t"),
+        (["u=rw", "drwxr-sr-x"], 0, "\t2655\t"),
+        (["a=rx", "drwsr-sr-x"], 0, "\t6555\t"),  # GNU keeps setuid and setgid on directories
+        (["a=rx", "-rwsr-sr-x"], 0, "\t0555\t"),
+        (["+t", "755"], 0, "\t1755\t"),
+        (["u+t", "755"], 0, "\t0755\t"),
+        (["u+s,o+s", "755"], 0, "\t4755\t"),
+        (["u+x,", "644"], 2, ""),
+        (["u+x", "644", "600"], 2, ""),
+        (["u+q"], 1, ""),
+        (["755", "u+x"], 2, ""),
+        (["u+x", "nosuchmode"], 2, ""),
+        ([f], 0, "\t4750\t-rwsr-x---\t"),
+        ([f], 0, lambda out: "You (" in out or "You are root" in out),
+        ([d], 0, "\t2775\tdrwxrwsr-x\t"),
+        (["o+w", f], 0, "\t4752\t"),
+        (["g-s", d], 0, "\t0775\t"),
+        ([os.path.join(tmp, "nope")], 2, ""),
+        ([os.path.join(evil, "f")], 0, "world-writable without sticky: anyone can replace it"),
+        (["umask", "027"], 0, "umask\t027 file\t0640\t-rw-r-----\tu=rw,g=r,o=\t"),
+        (["umask", "027"], 0, "umask\t027 directory\t0750\tdrwxr-x---\tu=rwx,g=rx,o=\t"),
+        (["umask"], 0, "umask\t022 file\t0644\t"),
+        (["umask", "0777"], 0, "\t0000\t"),
+        (["umask", "0778"], 2, ""),
+        (["find"], 0, "find\tsetuid files\t\t\tfind / -perm -4000 -type f 2>/dev/null\t"),
+        (["find", "4755"], 0, "find / -perm -4755 2>/dev/null"),
+        (["find", "u+s"], 0, "find / -perm /4000 2>/dev/null"),
+        (["find", "zz"], 2, ""),
+        (["ssh", "key"], 0, "common\t~/.ssh/id_* private SSH key\t0600\t"),
+        (["docker"], 0, "\t0660\t"),
+        (["zzqqxx"], 1, ""),
+        (["--bogus"], 2, ""),
+        (["\x1b[31m"], 1, ""),
+        (["--help"], 0, "Exit status"),
+    ]
+    env = dict(os.environ, NO_COLOR="1")
+    fails = 0
+    for args, code, want in cases:
+        r = subprocess.run([sys.executable, os.path.abspath(__file__)] + args, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                           preexec_fn=lambda: os.umask(0o022))
+        out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+        ok = r.returncode == code and (want(out) if callable(want) else want in out)
+        ok = ok and "\x1b" not in out + err and "Traceback" not in err
+        if not ok:
+            print(f"FAIL {safe(' '.join(args), 80)}: exit {r.returncode} (want {code})\n"
+                  f"     out {out[:300]!r}\n     err {err[:200]!r}")
+            fails += 1
+    # Invariants over every mode: ls string and symbolic form both round-trip.
+    bad = 0
+    for p in range(ALL + 1):
+        for t in "-d":
+            parsed = parse_mode(ls_string(p, t))
+            if not parsed or parsed[0] != p:
+                bad += 1
+        if adjust(p ^ ALL, False, 0o022, compile_mode(symbolic(p))) != p:
+            bad += 1
+        if compile_mode(f"0{p:04o}") is None or adjust(ALL ^ p, True, 0, compile_mode(f"0{p:04o}")) != p:
+            bad += 1
+    # Short octal keeps a directory's setuid and setgid, five digits clear them (GNU).
+    for spec, want in (("755", 0o6755), ("00755", 0o755), ("2700", 0o6700)):
+        if adjust(0o6000, True, 0, compile_mode(spec)) != want or adjust(0o6000, False, 0, compile_mode(spec)) != \
+                int(spec, 8):
+            bad += 1
+    if bad:
+        print(f"FAIL round trip: {bad} modes")
+        fails += 1
+    if any(c in "".join(x for row in COMMON for x in row) + __doc__ for c in "–—"):
+        print("FAIL dash in data")
+        fails += 1
+    # Terminal view: colour off with NO_COLOR, and a hostile path never reaches the terminal raw.
+    import pty
+    master, slave = pty.openpty()
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), os.path.join(evil, "f"), "4755"],
+                         stdout=slave, stderr=slave, env=env)
+    os.close(slave)
+    out = b""
+    while True:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    os.close(master)
+    if p.wait() != 0 or b"\x1b" in out or b"  owner  rws  read, write, run" not in out:
+        print(f"FAIL tty view: exit {p.returncode}, out {out[:300]!r}")
+        fails += 1
+    # Reader already gone (whatchmod find | head): exit 0, no traceback.
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "find"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    if p.wait() != 0 or b"Traceback" in err:
+        print(f"FAIL closed stdout: exit {p.returncode}, err {err[-200:]!r}")
+        fails += 1
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{len(cases) + 4} cases, {fails} failures")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    try:
+        try:
+            sys.exit(main())
+        finally:
+            sys.stdout.flush()  # a closed pipe must surface here, not at interpreter exit
+    except BrokenPipeError:  # whatchmod find | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
