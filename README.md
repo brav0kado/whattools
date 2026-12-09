@@ -31,9 +31,12 @@ Curated list of common ports with notes on what to check. Falls back to `/etc/se
 whatport 445          # exact port
 whatport smb          # search name/description (case-insensitive, regex ok)
 whatport 8000-8100    # port range
+whatport 80 443 8080  # several ports/ranges at once
 whatport -a           # list the whole curated table
 whatport -s 5985      # skip the curated list, system databases only
 ```
+
+Exit status: 0 found, 1 no match, 2 bad input (invalid port, backwards range, bad regex).
 
 Needs: bash 4+. Optional: `nmap` installed, for the richer fallback data.
 

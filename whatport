@@ -4,9 +4,11 @@
 #   whatport 445            exact port
 #   whatport smb            search name/description (case-insensitive, regex ok)
 #   whatport 8000-8100      port range
+#   whatport 80 443 8080    several ports/ranges at once
 #   whatport -a             list everything
 #   whatport -s <term>      skip curated list, query /etc/services + nmap-services only
 # Falls back to /etc/services and nmap-services when the curated list has no hit.
+# Exit status: 0 found, 1 no match, 2 bad input.
 
 set -o pipefail
 
@@ -216,15 +218,22 @@ print_row() { # port proto name desc
   return 0
 }
 
-# Does curated port field (single or range "a-b") contain $1?
-port_in() {
-  local field=$1 p=$2
-  if [[ $field == *-* ]]; then
-    (( p >= ${field%-*} && p <= ${field#*-} ))
-  else
-    (( p == field ))
-  fi
+die() { echo "whatport: $*" >&2; exit 2; }
+
+is_port_arg() { [[ $1 =~ ^[0-9]+(-[0-9]+)?$ ]]; }
+
+# Validate a port or "lo-hi" range and set LO/HI. 10# forces base 10:
+# without it bash reads "0445" as octal 293 and "089" is an error.
+port_bounds() {
+  local lo=${1%-*} hi=${1#*-}
+  (( ${#lo} <= 5 && ${#hi} <= 5 )) || die "port out of range (0-65535): $1"
+  LO=$((10#$lo)) HI=$((10#$hi))
+  (( HI <= 65535 )) || die "port out of range (0-65535): $1"
+  (( LO <= HI )) || die "range is backwards: $1"
 }
+
+# Check once up front; otherwise bash complains once per curated row and awk dies later.
+valid_regex() { [[ "" =~ $1 ]] 2>/dev/null; (( $? != 2 )); }
 
 curated_port() {   # $1 lo, $2 hi
   local lo=$1 hi=$2 found=1 port proto name desc
@@ -270,26 +279,45 @@ system_lookup() {
   echo "no match"; return 1
 }
 
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+# Print the leading comment block (minus the shebang) as help.
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
+
+port_lookup() {   # $1 port or range, $2 sys_only
+  port_bounds "$1"
+  if (( $2 )); then
+    system_lookup "$1" "$LO" "$HI"
+  else
+    curated_port "$LO" "$HI" || system_lookup "$1" "$LO" "$HI"
+  fi
+}
 
 main() {
   local sys_only=0
   case $1 in
     -h|--help|"") usage; exit 0 ;;
     -a|--all) while IFS='|' read -r p pr n d; do print_row "$p" "$pr" "$n" "$d"; done < <(data); exit 0 ;;
-    -s|--system) sys_only=1; shift ;;
+    -s|--system) sys_only=1; shift; (( $# )) || die "-s needs a port, range or search term" ;;
   esac
 
+  # All args are ports/ranges: look each one up. Otherwise join them into one search term.
+  local arg all_ports=1 rc=1 first=1
+  for arg; do is_port_arg "$arg" || { all_ports=0; break; }; done
+
+  if (( all_ports )); then
+    for arg; do port_bounds "$arg"; done   # reject bad input before printing anything
+    for arg; do
+      (( first )) || echo
+      first=0
+      port_lookup "$arg" "$sys_only" && rc=0
+    done
+    exit $rc
+  fi
+
   local q=$*
-  if [[ $q =~ ^[0-9]+$ ]]; then
-    (( sys_only )) && { system_lookup "$q" "$q" "$q"; exit; }
-    curated_port "$q" "$q" || system_lookup "$q" "$q" "$q"
-  elif [[ $q =~ ^([0-9]+)-([0-9]+)$ ]]; then
-    local lo=${BASH_REMATCH[1]} hi=${BASH_REMATCH[2]}
-    (( sys_only )) && { system_lookup "$q" "$lo" "$hi"; exit; }
-    curated_port "$lo" "$hi" || system_lookup "$q" "$lo" "$hi"
+  valid_regex "$q" || die "invalid regex: $q"
+  if (( sys_only )); then
+    system_lookup "$q"
   else
-    (( sys_only )) && { system_lookup "$q"; exit; }
     curated_search "$q" || system_lookup "$q"
   fi
 }
