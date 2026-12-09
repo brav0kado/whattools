@@ -11,7 +11,7 @@ whatnum - hashcat masks for mobile phone number formats, by country.
 
 Then: hashcat -a 3 -m 22000 capture.hc22000 za.hcmask   (WPA passwords that are phone numbers)
 Each country gets national, bare and international (with and without +) forms.
-Exit status: 0 found, 1 no match or bad input.
+Exit status: 0 found, 1 no match, 2 bad input.
 
 Pattern mini-language (data table below):
   d       any digit            -> ?d
@@ -251,20 +251,33 @@ def lookup(q):
             if ql in c.name.lower() or ql in c.aliases or ql == c.iso.lower()]
 
 
+def safe(s, n=60):
+    """Echoed input: no control characters reach the terminal."""
+    s = "".join(c if c.isprintable() else "?" for c in s)
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def fail(msg, code):
+    print(f"whatnum: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
 def main():
     args = sys.argv[1:]
     if len(args) > 1:
-        sys.exit("usage: whatnum [iso|name|+cc|number]")
+        fail("give one country, dialing code or number (try --help)", 2)
     if not args or not args[0].strip():
         return list_all()
     if args[0] in ("-h", "--help"):
         print(__doc__.strip()); return
+    if args[0].startswith("-"):
+        fail(f"unknown option {safe(args[0])} (try --help)", 2)
     try:
         res = lookup(args[0])
-    except LookupError as e:
-        sys.exit(f"whatnum: {e}")
+    except LookupError as e:  # input that can't be looked up, e.g. a number too short
+        fail(safe(str(e), 200), 2)
     if not res:
-        sys.exit(f"whatnum: no match for '{args[0]}' (run without args to list)")
+        fail(f"no match for '{safe(args[0])}' (run without args to list)", 1)
     if not TTY:
         return emit_hcmask(res)
     for c, only in res:
@@ -273,4 +286,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
