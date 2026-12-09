@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""
+whatcode - HTTP status codes with testing notes, vendor codes, and 403 bypass requests to try.
+
+  whatcode 403                  one code: what it means and what to try next
+  whatcode 401 403 405          several at once
+  whatcode 4xx                  every code in a class (also 1xx 2xx 3xx 5xx, or all)
+  whatcode 404.8                IIS substatus; 404.x lists them all
+  whatcode 520 1020             vendor codes: nginx, Cloudflare, AWS ELB, IIS, Laravel ...
+  whatcode rate limit           search every name and note (all words must appear)
+  curl -sI URL | whatcode       read status lines and headers (also curl -v 2>&1, -L chains)
+  whatcode bypass URL [curl args]
+                                curl requests that try to get past a 403 or 401 on URL
+  whatcode --selftest           run the built-in checks
+
+bypass prints one curl line per idea (path normalisation, encoding, path rewrite
+headers, trusted-IP headers, other methods and HTTP versions). Each prints the
+status, the size and its label, so pasting the block gives a table to compare with
+the baseline. Extra curl args go on every line, for example a cookie or Burp:
+  whatcode bypass https://target/admin -H 'Cookie: s=1' -x http://127.0.0.1:8080
+Nothing is sent by whatcode itself. Only test what you are authorised to test.
+
+Unassigned codes from 100 to 599 show how clients must treat them (as x00).
+IIS substatus codes never go over the wire: the client sees 404, the substatus is
+in the IIS log (sc-substatus) and on detailed error pages.
+Piped output is TSV: kind (status or header), code, source, name, note.
+NO_COLOR is honoured. Exit status: 0 found, 1 no match, 2 bad input.
+"""
+import os
+import re
+import shlex
+import shutil
+import sys
+import textwrap
+from urllib.parse import urlsplit
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+STDIN_CAP = 4 << 20
+
+R = "RFC 9110"
+# (code, source, name, note). Standard names match the IANA registry.
+CODES = [
+    # ---------- 1xx ----------
+    ("100", R, "Continue",
+     "Interim reply to Expect: 100-continue: send the body. Front ends and back ends that disagree on "
+     "Expect handling have been used in request smuggling research."),
+    ("101", R, "Switching Protocols",
+     "Upgrade accepted: WebSocket, or h2c. A proxy that forwards Upgrade: h2c to the back end lets you "
+     "tunnel past the proxy's path rules (h2c smuggling). For WebSockets, test the handshake's Origin "
+     "check (cross-site WebSocket hijacking) and authorisation on each message."),
+    ("102", "RFC 2518", "Processing", "WebDAV interim reply for a long request. Deprecated; rare."),
+    ("103", "RFC 8297", "Early Hints",
+     "Interim reply with Link: preload headers before the real response. Harmless; tells you the stack "
+     "is recent (CDN or app server support)."),
+    ("104", "IETF draft", "Upload Resumption Supported",
+     "Temporary IANA registration for the resumable uploads draft. Upload endpoints that resume by "
+     "offset: check who can append to or read an upload resource."),
+    # ---------- 2xx ----------
+    ("200", R, "OK",
+     "Success, or a soft 404: many apps answer 200 with an error page or an API error body. When "
+     "fuzzing, baseline a random path and filter by size or words (ffuf -ac, -fs, -fw). On an access "
+     "control test, compare the body, not the code."),
+    ("201", R, "Created",
+     "Resource created; Location usually names it. Check the returned ID for IDOR, and whether fields you "
+     "should not set (role, owner, price) were accepted (mass assignment)."),
+    ("202", R, "Accepted",
+     "Queued for later. Errors surface somewhere else (email, webhook, job status endpoint), so blind "
+     "payloads (SSRF, injection) need out-of-band detection."),
+    ("203", R, "Non-Authoritative Information", "A transforming proxy changed the origin's 200 response."),
+    ("204", R, "No Content",
+     "Success with no body; CORS preflights and many DELETE and PUT handlers answer this. A 204 on a "
+     "state-changing request you should not be allowed to make is still a finding: verify the effect."),
+    ("205", R, "Reset Content", "Tells the client to reset the form view. Rare."),
+    ("206", R, "Partial Content",
+     "Range request honoured. Useful for pulling the start or end of a large file (logs, backups) and "
+     "for checking whether a filter only inspects part of a response."),
+    ("207", "RFC 4918", "Multi-Status",
+     "WebDAV: one status per resource in an XML body. PROPFIND worked, so WebDAV is on: try PUT, MOVE "
+     "and COPY (davtest, cadaver) for upload to an executable path."),
+    ("208", "RFC 5842", "Already Reported", "WebDAV binding: member already listed in this reply."),
+    ("226", "RFC 3229", "IM Used", "Delta encoding result. Rare."),
+    # ---------- 3xx ----------
+    ("300", R, "Multiple Choices",
+     "Several representations; Apache MultiViews can answer this or 406 with a list of the files that "
+     "match, which reveals backup and source names (index.php.bak)."),
+    ("301", R, "Moved Permanently",
+     "Browsers cache it and may turn POST into GET. Read Location: user input reflected there is an open "
+     "redirect or, with CRLF, header injection. A redirect to http:// leaks the request in clear."),
+    ("302", R, "Found",
+     "Temporary redirect, the usual login bounce. Read the body of a 302 to /login: an app that renders "
+     "the protected page and then redirects leaks it (execution after redirect). Location built from "
+     "input: open redirect, OAuth redirect_uri abuse, CRLF."),
+    ("303", R, "See Other", "Redirect that always becomes GET; the post/redirect/get pattern."),
+    ("304", R, "Not Modified",
+     "Conditional request matched the cache validator, so no body. Drop If-None-Match and "
+     "If-Modified-Since to see the content (Burp can strip them for you)."),
+    ("305", R, "Use Proxy", "Deprecated; clients ignore it."),
+    ("306", R, "(Unused)", "Reserved; never sent."),
+    ("307", R, "Temporary Redirect",
+     "Like 302 but method and body are kept: a POST stays a POST, body included. Matters for CSRF via "
+     "redirect and for credentials posted through a redirect chain. HSTS upgrades show as an internal 307."),
+    ("308", R, "Permanent Redirect", "Like 301 but method and body are kept."),
+    # ---------- 4xx ----------
+    ("400", R, "Bad Request",
+     "The request did not parse. Which layer said it matters: a CDN, proxy or WAF error page versus the "
+     "app's own error tells you where the input stopped. Payloads that one layer accepts and the next "
+     "rejects point at parser differences (request smuggling, header and path normalisation). Read error "
+     "bodies for stack traces and framework names."),
+    ("401", R, "Unauthorized",
+     "Not authenticated: credentials missing or wrong. 401 asks who you are, 403 knows and says no. "
+     "Read WWW-Authenticate for the scheme: NTLM or Negotiate leak the internal domain and host name "
+     "(nmap --script http-ntlm-info), Basic shows the realm. Test the same path with other methods, "
+     "with a trailing slash or other casing, and with an expired or another user's token."),
+    ("402", R, "Payment Required",
+     "No standard meaning; APIs use it for billing or quota. Look for paid features gated only by this "
+     "check, and for price or plan fields the client sends."),
+    ("403", R, "Forbidden",
+     "Refused, whoever you are. First find out who refused: a WAF or CDN block page, the proxy, or the "
+     "app. Rules matched on the path string often miss other spellings: trailing /., //, ;/, encoded "
+     "characters, other casing on Windows servers, an extension. Rewrite headers (X-Original-URL), "
+     "trusted-IP headers, another method or HTTP/1.0 can land on a different rule. A 403 on a directory "
+     "says nothing about the files under it: keep fuzzing deeper. whatcode bypass URL prints these."),
+    ("404", R, "Not Found",
+     "No route, or a disguise: some apps answer 404 instead of 403 so you cannot tell a resource "
+     "exists (GitHub does for private repos). Two different 404 pages (proxy default versus app) show "
+     "which paths reach the back end. Soft 404s come back as 200: calibrate the fuzzer."),
+    ("405", R, "Method Not Allowed",
+     "The resource exists, just not for this method: a good fuzzing signal. Allow lists the methods "
+     "that work. Try them, and X-HTTP-Method-Override or _method=PUT on a POST, which some frameworks "
+     "honour."),
+    ("406", R, "Not Acceptable",
+     "Nothing matches the Accept headers. On Apache with MultiViews, asking /index with an odd Accept "
+     "type lists every index.* file, backups included."),
+    ("407", R, "Proxy Authentication Required",
+     "A forward proxy wants credentials (Proxy-Authenticate). You found a proxy: check whether it "
+     "relays to internal hosts once authenticated, or with default credentials if in scope."),
+    ("408", R, "Request Timeout",
+     "The server gave up waiting for the rest of the request. In smuggling tests a timeout on a "
+     "crafted Content-Length or Transfer-Encoding mismatch is the classic detection signal."),
+    ("409", R, "Conflict",
+     "State conflict: duplicate unique value or edit collision. On sign-up and invite flows it often "
+     "confirms an account exists (user enumeration). Limited-use actions that answer 409 are worth a "
+     "race condition test."),
+    ("410", R, "Gone",
+     "Removed on purpose. Old endpoints are worth a look in archives (waybackurls, gau) and on older "
+     "API versions (/v1 next to /v2)."),
+    ("411", R, "Length Required",
+     "The server insists on Content-Length. Relevant for smuggling and for chunked uploads."),
+    ("412", R, "Precondition Failed",
+     "If-Match or If-Unmodified-Since failed: optimistic locking. Drop the precondition header to see "
+     "if the server enforces it at all."),
+    ("413", R, "Content Too Large",
+     "Body over the limit. The limit tells you the WAF or proxy size: many WAFs inspect only the first "
+     "few KB of a body, so padding before the payload is a known evasion to test."),
+    ("414", R, "URI Too Long", "URL over the limit. Front end and back end limits that differ are a parser "
+     "difference worth noting."),
+    ("415", R, "Unsupported Media Type",
+     "Wrong Content-Type for this endpoint. Try the others: an endpoint that also accepts XML may be "
+     "open to XXE, and a JSON API that accepts text/plain or form data can be hit by cross-site forms "
+     "(CSRF without a preflight)."),
+    ("416", R, "Range Not Satisfiable", "The Range asked for is outside the resource. Content-Range gives the "
+     "real size."),
+    ("417", R, "Expectation Failed",
+     "Expect header refused. Expect: 100-continue handling differs between servers; that difference "
+     "has fed request smuggling research."),
+    ("418", "RFC 2324", "I'm a teapot",
+     "April Fools code (unused in RFC 9110). Seen from anti-bot layers and joke handlers; often means "
+     "you were classed as a bot."),
+    ("419", "Laravel", "Page Expired",
+     "Laravel's CSRF token mismatch or expired session. Confirms Laravel; send a fresh XSRF-TOKEN "
+     "cookie and X-XSRF-TOKEN header pair."),
+    ("420", "Twitter (legacy)", "Enhance Your Calm",
+     "Old Twitter API rate limit, also Spring's deprecated Method Failure. Treat as 429."),
+    ("421", R, "Misdirected Request",
+     "This connection cannot serve that Host: SNI and Host disagree, often after HTTP/2 connection "
+     "reuse. Shows the server checks SNI against Host; useful when probing virtual hosts on a shared "
+     "certificate."),
+    ("422", R, "Unprocessable Content",
+     "Parsed fine, failed validation: your request reached the business logic. Error bodies (FastAPI, "
+     "Rails, Laravel) list expected fields and types, which maps the schema and hints at mass "
+     "assignment."),
+    ("423", "RFC 4918", "Locked", "WebDAV resource lock. Some apps reuse it for a locked account."),
+    ("424", "RFC 4918", "Failed Dependency", "WebDAV: failed because an earlier operation failed."),
+    ("425", "RFC 8470", "Too Early",
+     "Refused in TLS 1.3 early data (0-RTT) because it could be replayed. Good: the server guards "
+     "against 0-RTT replay."),
+    ("426", R, "Upgrade Required",
+     "Use another protocol (TLS, HTTP/2, WebSocket); Upgrade says which."),
+    ("428", "RFC 6585", "Precondition Required",
+     "The server demands If-Match on updates to stop lost updates."),
+    ("429", "RFC 6585", "Too Many Requests",
+     "Rate limited; Retry-After and RateLimit or X-RateLimit headers show the window. Find what the "
+     "limit is keyed on: IP (does X-Forwarded-For change it?), account, session, or the exact path "
+     "(trailing slash, case, extra parameter). Check whether a success resets the counter. Missing "
+     "limits on login, OTP or reset flows are the finding; a 429 means test it, not drop it."),
+    ("431", "RFC 6585", "Request Header Fields Too Large",
+     "Headers over the limit. A site that lets you set many or large cookies on a parent domain can "
+     "make every request from a victim fail like this (cookie bomb)."),
+    ("440", "Microsoft", "Login Time-out",
+     "IIS and Exchange (OWA): session expired, log in again. Fingerprints Exchange."),
+    ("444", "nginx", "No Response",
+     "nginx closed the connection without replying (return 444); curl prints Empty reply from server. "
+     "Common on a default server block that drops unknown Host values: try the real host name."),
+    ("449", "Microsoft", "Retry With", "Microsoft extension: retry after sending the missing information."),
+    ("451", "RFC 7725", "Unavailable For Legal Reasons",
+     "Blocked for legal reasons, often by region. The Link header may name the authority."),
+    ("460", "AWS ELB", "Client Closed Connection",
+     "ALB log code: the client closed the connection before the idle timeout. Only in ALB access logs."),
+    ("463", "AWS ELB", "Too Many X-Forwarded-For Entries",
+     "ALB rejected a request whose X-Forwarded-For held more than 30 addresses. Confirms an AWS ALB; "
+     "relevant when testing trusted-IP header spoofing through it."),
+    ("464", "AWS ELB", "Incompatible Protocol",
+     "ALB: request protocol does not match the target group (for example HTTP/1.1 to a gRPC group)."),
+    ("494", "nginx", "Request Header Too Large",
+     "nginx log code; the client gets a 400 saying the header or cookie is too large."),
+    ("495", "nginx", "SSL Certificate Error",
+     "nginx log code for a bad client certificate; the client gets a 400 page. mTLS is in front of this "
+     "host."),
+    ("496", "nginx", "SSL Certificate Required",
+     "nginx log code: no client certificate sent; the client gets a 400 page. mTLS is required."),
+    ("497", "nginx", "HTTP Request Sent to HTTPS Port",
+     "nginx log code; the client gets a 400 saying plain HTTP went to an HTTPS port."),
+    ("499", "nginx", "Client Closed Request",
+     "nginx log code only: the client left before the reply. Lots of them in logs mean slow back ends "
+     "or clients timing out."),
+    # ---------- 5xx ----------
+    ("500", R, "Internal Server Error",
+     "Your input reached code that broke. Diff it against a working request: a quote points at SQL, "
+     "template syntax at SSTI, a type swap in JSON at weak parsing. Look for stack traces and debug "
+     "pages (Werkzeug console, Laravel Ignition, Django DEBUG, ASP.NET yellow screen)."),
+    ("501", R, "Not Implemented", "The server does not support the method at all (as opposed to 405 for this "
+     "resource). Useful when mapping which methods the stack knows."),
+    ("502", R, "Bad Gateway",
+     "A proxy got an invalid reply from the back end. Shows there is a proxy and a back end; input that "
+     "makes the back end crash or return bad headers turns into 502s. Platforms also return it for "
+     "unconfigured hosts: check the CNAME before calling it a takeover."),
+    ("503", R, "Service Unavailable",
+     "Down, overloaded, or maintenance; Retry-After may say when. Also what some WAFs, Varnish (Guru "
+     "Meditation) and platforms send for unknown hosts or blocks."),
+    ("504", R, "Gateway Timeout",
+     "The proxy timed out waiting for the back end. A time-based payload that sleeps past the proxy "
+     "timeout shows up as a 504 instead of a slow 200: still a blind signal, compare against a zero "
+     "delay."),
+    ("505", R, "HTTP Version Not Supported", "The server rejected the protocol version in the request line."),
+    ("506", "RFC 2295", "Variant Also Negotiates", "Content negotiation misconfiguration. Rare."),
+    ("507", "RFC 4918", "Insufficient Storage", "WebDAV: no space to store the request. Upload endpoint."),
+    ("508", "RFC 5842", "Loop Detected", "WebDAV binding loop with Depth: infinity."),
+    ("509", "Apache/cPanel", "Bandwidth Limit Exceeded", "Hosting bandwidth cap, not an HTTP standard code."),
+    ("510", "RFC 2774", "Not Extended (OBSOLETED)", "Historic HTTP extension framework. Never seen in practice."),
+    ("511", "RFC 6585", "Network Authentication Required",
+     "Captive portal: log in to the network first. Not from the site you asked for."),
+    ("520", "Cloudflare", "Web Server Returned an Unknown Error",
+     "Cloudflare reached the origin but the reply was empty or invalid. Input that makes the origin "
+     "crash or send bad headers shows as 520."),
+    ("521", "Cloudflare", "Web Server Is Down",
+     "The origin refused Cloudflare's connection. Often the origin allows Cloudflare IPs only; if you find "
+     "the origin IP, test whether it answers you directly (in scope only)."),
+    ("522", "Cloudflare", "Connection Timed Out", "TCP connection from Cloudflare to the origin timed out."),
+    ("523", "Cloudflare", "Origin Is Unreachable", "Cloudflare has no route to the origin (DNS or routing)."),
+    ("524", "Cloudflare", "A Timeout Occurred",
+     "The origin accepted the connection but sent no reply within about 100 seconds. Slow back end, "
+     "or a time-based payload."),
+    ("525", "Cloudflare", "SSL Handshake Failed", "TLS between Cloudflare and the origin failed."),
+    ("526", "Cloudflare", "Invalid SSL Certificate",
+     "Full (strict) mode and the origin certificate did not validate."),
+    ("527", "Cloudflare", "Railgun Error", "Retired Railgun connection error."),
+    ("529", "unofficial", "Site is overloaded", "Used by some APIs and services for overload; treat as 503."),
+    ("530", "Cloudflare", "Origin Error",
+     "Sent with a Cloudflare 1xxx error on the page (for example 1016, origin DNS error); look up that "
+     "number."),
+    ("561", "AWS ELB", "Unauthorized",
+     "ALB authenticate action: the identity provider returned an error."),
+    ("598", "unofficial", "Network Read Timeout", "Some proxies: timed out reading from the back end."),
+    ("599", "unofficial", "Network Connect Timeout", "Some proxies: timed out connecting to the back end."),
+    ("999", "LinkedIn", "Request Denied", "LinkedIn's anti-automation answer: you were classed as a scraper."),
+    ("0", "client", "No Response",
+     "Browser devtools, ffuf and others show 0 when there was no HTTP response: connection reset or "
+     "refused, TLS failure, CORS block, mixed content, or an extension blocked it."),
+    # ---------- Cloudflare 1xxx (page error codes, HTTP status is usually 403 or 5xx) ----------
+    ("1003", "Cloudflare", "Direct IP Access Not Allowed",
+     "You requested a Cloudflare IP without a configured host name. Send the real Host header."),
+    ("1006", "Cloudflare", "Access Denied: IP Banned", "The site owner banned your IP. Also 1007 and 1008."),
+    ("1010", "Cloudflare", "Browser Signature Banned",
+     "Blocked on the client fingerprint (User-Agent, TLS and HTTP characteristics), not the IP. Plain "
+     "curl and scripted clients hit this; use a real browser or a proxy like Burp's own."),
+    ("1015", "Cloudflare", "You Are Being Rate Limited", "A Cloudflare rate limiting rule fired. See 429 notes."),
+    ("1016", "Cloudflare", "Origin DNS Error",
+     "Cloudflare cannot resolve the origin host name in its DNS records. Worth recording for takeover "
+     "triage, but it is not one by itself."),
+    ("1020", "Cloudflare", "Access Denied (firewall rule)",
+     "A Cloudflare WAF custom rule blocked the request (HTTP 403). The rule matched something in this "
+     "request: change one thing at a time (path, header, body, User-Agent) to find what."),
+    # ---------- IIS substatus (log and detailed error page only) ----------
+    ("401.1", "IIS", "Logon failed", "Wrong credentials."),
+    ("401.2", "IIS", "Logon failed due to server configuration",
+     "No authentication method in common; check WWW-Authenticate."),
+    ("401.3", "IIS", "Unauthorized due to ACL on resource", "Authenticated, but NTFS permissions deny the file."),
+    ("403.4", "IIS", "SSL required", "Plain HTTP refused; use HTTPS."),
+    ("403.6", "IIS", "IP address rejected", "IP restriction rule. Trusted-IP headers do not help here: IIS checks the "
+     "socket address unless a proxy feature says otherwise."),
+    ("403.7", "IIS", "Client certificate required", "mTLS on this path."),
+    ("403.14", "IIS", "Directory listing denied", "The directory exists and has no default document: fuzz inside it."),
+    ("403.16", "IIS", "Client certificate untrusted or invalid", "mTLS: the certificate chain failed."),
+    ("403.502", "IIS", "Too many requests from the same client IP",
+     "Dynamic IP Restrictions limit reached: IIS's rate limiting."),
+    ("403.503", "IIS", "Rejected due to IP address restriction", "IP and domain restriction rule."),
+    ("404.0", "IIS", "Not found", "Plain not found."),
+    ("404.2", "IIS", "ISAPI or CGI restriction", "The handler exists but is not allowed to run."),
+    ("404.3", "IIS", "MIME type restriction",
+     "No MIME mapping for this extension, so the file exists but will not be served. Try other names "
+     "for the same content."),
+    ("404.4", "IIS", "No handler configured", "Nothing is mapped to run this extension or verb."),
+    ("404.5", "IIS", "URL sequence denied", "Request filtering blocked a sequence in the URL (often ..)."),
+    ("404.6", "IIS", "Verb denied", "Request filtering denies this HTTP method."),
+    ("404.7", "IIS", "File extension denied",
+     "Request filtering denies this extension (.config, .mdb, .bak ...). The file may well exist: "
+     "look for other ways to read it (an alternate path, a backup name, a file read bug)."),
+    ("404.8", "IIS", "Hidden namespace",
+     "A hidden segment like bin, App_Data, App_Code or web.config. Confirms an ASP.NET layout; the "
+     "contents are worth a path traversal or file read attempt."),
+    ("404.11", "IIS", "Double escape sequence",
+     "Request filtering rejected a double-encoded URL (%252e). allowDoubleEscaping is off; plain "
+     "encoding may still pass."),
+    ("404.15", "IIS", "Query string too long", "Request filtering limit on the query string."),
+    ("404.18", "IIS", "Query string sequence denied", "Request filtering blocked a sequence in the query string."),
+    ("404.19", "IIS", "Denied by filtering rule", "A custom request filtering rule matched."),
+    ("500.19", "IIS", "Configuration data is invalid",
+     "Broken web.config. Detailed error pages show the config file path and the offending lines."),
+    ("502.3", "IIS", "Bad gateway: forwarder connection error",
+     "ARR or the ASP.NET Core module could not reach the back end process."),
+    ("503.0", "IIS", "Application pool unavailable", "The app pool is stopped or crashed."),
+]
+
+CLASSES = {
+    "1": "Informational", "2": "Successful", "3": "Redirection",
+    "4": "Client Error", "5": "Server Error",
+}
+BY_CODE = {}
+for _c in CODES:
+    BY_CODE.setdefault(_c[0], []).append(_c)
+
+# Headers worth a line when reading curl output. (test, source, name, note); test gets the
+# header dict {lowercase name: [values]} and returns a value to show or None.
+def _first(h, name):
+    v = h.get(name)
+    return v[0] if v else None
+
+
+def _contains(h, name, word):
+    v = _first(h, name)
+    return v if v and word in v.lower() else None
+
+
+HINTS = [
+    (lambda h: _first(h, "cf-ray") or _contains(h, "server", "cloudflare"), "Cloudflare", "Behind Cloudflare",
+     "52x codes and 1xxx error pages come from Cloudflare, not the app. An origin IP found in old DNS, "
+     "certificates or mail headers lets you test the app without the WAF, if the origin is in scope."),
+    (lambda h: _first(h, "x-amz-cf-id") or _contains(h, "via", "cloudfront"), "CloudFront",
+     "Behind Amazon CloudFront", "Error pages saying 'Generated by cloudfront' are the CDN, not the app. "
+     "AWS WAF may sit here."),
+    (lambda h: _contains(h, "server", "awselb"), "AWS ELB", "AWS load balancer answered",
+     "This reply came from the ALB itself, not a target: the request never reached the app."),
+    (lambda h: _first(h, "x-amzn-requestid"), "AWS", "AWS API Gateway or Lambda",
+     "Serverless or API Gateway in front. Check for stage paths (/dev, /prod) and unauthenticated methods."),
+    (lambda h: _contains(h, "server", "akamai") or _first(h, "akamai-grn"), "Akamai", "Behind Akamai",
+     "An 'Access Denied ... Reference #' page is Akamai's WAF, not the app."),
+    (lambda h: _first(h, "x-fastly-request-id") or (_first(h, "x-served-by") or "").startswith("cache-")
+     and _first(h, "x-served-by"), "Fastly", "Behind Fastly", "Fastly CDN (Varnish based)."),
+    (lambda h: _first(h, "x-azure-ref"), "Azure", "Behind Azure Front Door", "Azure Front Door, maybe with its WAF."),
+    (lambda h: _first(h, "x-sucuri-id"), "Sucuri", "Behind Sucuri WAF", "Sucuri cloud WAF in front."),
+    (lambda h: _first(h, "x-iinfo") or _contains(h, "x-cdn", "imperva") or _contains(h, "x-cdn", "incapsula"),
+     "Imperva", "Behind Imperva (Incapsula)", "Imperva cloud WAF in front."),
+    (lambda h: _first(h, "x-vercel-id"), "Vercel", "Hosted on Vercel", "Vercel edge; often Next.js behind it."),
+    (lambda h: _first(h, "x-nf-request-id"), "Netlify", "Hosted on Netlify", "Netlify edge."),
+    (lambda h: _first(h, "x-varnish") or _contains(h, "via", "varnish"), "Varnish", "Varnish cache in path",
+     "A cache: check what it keys on before testing cache poisoning or deception (in scope only)."),
+]
+COOKIE_STACKS = (
+    ("phpsessid", "PHP"), ("jsessionid", "Java servlet container"), ("asp.net_sessionid", "ASP.NET"),
+    (".aspxauth", "ASP.NET forms auth"), ("laravel_session", "Laravel"), ("xsrf-token", "Laravel or Angular"),
+    ("connect.sid", "Express (Node.js)"), ("ci_session", "CodeIgniter"), ("csrftoken", "Django"),
+    ("wordpress_", "WordPress"), ("wp-settings", "WordPress"), ("__vercel", "Vercel"),
+)
+SHOWN = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "location", "allow",
+         "retry-after", "ratelimit-limit", "ratelimit-remaining", "ratelimit-reset", "x-ratelimit-limit",
+         "x-ratelimit-remaining", "x-ratelimit-reset", "content-location")
+
+STATUS_RE = re.compile(r"(?:< )?HTTP/(\d(?:\.\d)?) (\d{3})(?: (.*))?")
+HEADER_RE = re.compile(r"(?:< )?([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*)")
+
+
+def die(msg):
+    print(f"whatcode: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def safe(s, n=60):
+    """Echoed input never puts control characters on the terminal."""
+    s = "".join(c if c.isprintable() else "?" for c in str(s))
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def col(s, c):
+    return f"\033[{c}m{s}\033[0m" if COLOR else s
+
+
+def row(c):
+    return ("status", c[0], c[1], c[2], c[3])
+
+
+def is_sub(code):
+    return "." in code
+
+
+def sort_key(code):
+    main, _, sub = code.partition(".")
+    return (int(main), int(sub) if sub else -1)
+
+
+# ---------- lookup ----------
+def unassigned(n):
+    cls = str(n)[0]
+    base = BY_CODE[cls + "00"][0][2]
+    return ("status", str(n), "unassigned", f"Unassigned {cls}xx",
+            f"Not in the IANA registry. Clients must treat an unknown code as {cls}00 ({base}). A custom "
+            f"code usually belongs to one app, proxy or vendor: search it with the product name.")
+
+
+def lookup(word):
+    """Rows for one identifier, None if the word is not an identifier."""
+    w = word.lower()
+    if w == "all":
+        return [row(c) for c in sorted(CODES, key=lambda c: sort_key(c[0]))], True
+    if re.fullmatch(r"[1-5]xx", w):
+        rows = [row(c) for c in CODES if c[0][0] == w[0] and len(c[0]) == 3]
+        return sorted(rows, key=lambda r: sort_key(r[1])), True
+    m = re.fullmatch(r"(\d{3})\.[x*]", w)
+    if m:
+        rows = [row(c) for c in CODES if c[0].startswith(m.group(1) + ".")]
+        return sorted(rows, key=lambda r: sort_key(r[1])), True
+    if re.fullmatch(r"\d{3}\.\d{1,3}", w):
+        return [row(c) for c in BY_CODE.get(w, [])], False
+    if re.fullmatch(r"\d{1,4}", w):
+        n = int(w)
+        hits = [row(c) for c in BY_CODE.get(str(n), [])]
+        if not hits and 100 <= n <= 599:
+            hits = [unassigned(n)]
+        return hits, False
+    return None
+
+
+def search(words):
+    words = [w.lower() for w in words]
+    hits = []
+    for c in CODES:
+        text = " ".join(c).lower()
+        if all(w in text for w in words):
+            hits.append(row(c))
+    return hits
+
+
+# ---------- reading curl output ----------
+def parse_responses(text):
+    """Status line + headers blocks from curl -i/-I/-v output, a Burp paste, or similar."""
+    out, cur, in_head = [], None, False
+    for line in text.splitlines():
+        line = line.rstrip("\r")
+        m = STATUS_RE.fullmatch(line.strip())
+        if m:
+            cur = {"code": m.group(2), "headers": {}}
+            out.append(cur)
+            in_head = True
+            continue
+        if not in_head:
+            continue
+        if not line.strip() or line.strip() == "<":
+            in_head = False
+            continue
+        h = HEADER_RE.fullmatch(line.strip())
+        if h:
+            cur["headers"].setdefault(h.group(1).lower(), []).append(h.group(2).strip())
+    return out
+
+
+def header_rows(h):
+    rows = []
+    for test, source, name, note in HINTS:
+        v = test(h)
+        if v:
+            rows.append(("header", "cdn", source, name, note))
+    for v in h.get("www-authenticate", []):
+        scheme = v.split(None, 1)[0].lower() if v.split() else ""
+        if scheme in ("ntlm", "negotiate"):
+            note = ("Windows auth over HTTP. An anonymous NTLM handshake returns the internal domain, host "
+                    "and DNS names: nmap -p443 --script http-ntlm-info --script-args http-ntlm-info.root=/path")
+        elif scheme == "basic":
+            note = "Basic: credentials go base64-encoded on every request. The realm often names the product."
+        elif scheme == "bearer":
+            note = "Bearer token. error= and error_description= say why it was refused (missing, expired, scope)."
+        elif scheme == "digest":
+            note = "Digest auth: the realm and nonce are shown; the algorithm may be weak MD5."
+        else:
+            note = "Authentication scheme the server offers."
+        rows.append(("header", "www-authenticate", "header", safe(v, 120), note))
+    for name in SHOWN:
+        for v in h.get(name, []):
+            rows.append(("header", name, "header", safe(v, 200), ""))
+    seen = set()
+    for v in h.get("set-cookie", []):
+        cname = v.split("=", 1)[0].strip().lower()
+        for prefix, stack in COOKIE_STACKS:
+            if cname.startswith(prefix) and stack not in seen:
+                seen.add(stack)
+                rows.append(("header", "set-cookie", "header", safe(v.split(";", 1)[0], 60),
+                             f"Cookie name suggests {stack}."))
+    return rows
+
+
+def from_stdin():
+    data = sys.stdin.buffer.read(STDIN_CAP)
+    responses = parse_responses(data.decode("latin-1"))
+    if not responses:
+        print("whatcode: no HTTP status line in the input (pipe curl -i, -I or -v 2>&1 output)",
+              file=sys.stderr)
+        return 1
+    blocks = []
+    for r in responses:
+        rows, _ = lookup(r["code"])
+        rows = rows or [("status", r["code"], "unknown", "Not a known code", "")]
+        blocks.append(rows + header_rows(r["headers"]))
+    show_blocks(blocks)
+    return 0
+
+
+# ---------- 403 bypass requests ----------
+TRUSTED_IP = ("X-Forwarded-For", "X-Real-IP", "X-Client-IP", "True-Client-IP", "X-Originating-IP",
+              "X-Remote-Addr", "X-Remote-IP", "X-Custom-IP-Authorization", "Cluster-Client-IP")
+
+
+def bypass_variants(url):
+    """(label, url, extra curl args) for each idea. Paths keep their spelling via --path-as-is."""
+    u = urlsplit(url)
+    path = u.path.rstrip("/")
+    if not path:
+        die("bypass needs a path to test, like https://host/admin")
+    prefix, _, seg = path.rpartition("/")
+    base = f"{u.scheme}://{u.netloc}"
+    query = f"?{u.query}" if u.query else ""
+    p = lambda s: base + s + query
+    first = seg[0]
+    v = [
+        ("baseline", p(u.path), []),
+        ("trailing slash", p(f"{prefix}/{seg}/"), []),
+        ("trailing /.", p(f"{prefix}/{seg}/."), []),
+        ("double slashes", p(f"{prefix}//{seg}//"), []),
+        ("leading /./", p(f"{prefix}/./{seg}/"), []),
+        ("encoded dot segment", p(f"{prefix}/%2e/{seg}"), []),
+        ("double-encoded dot", p(f"{prefix}/%252e/{seg}"), []),
+        ("encoded first char", p(f"{prefix}/%{ord(first):02X}{seg[1:]}"), []) if first.isascii()
+        and first.isalnum() else None,
+        ("semicolon after", p(f"{prefix}/{seg};/"), []),
+        ("semicolon before", p(f"{prefix}/;/{seg}"), []),
+        ("..;/ (Tomcat)", p(f"{prefix}/{seg}..;/"), []),
+        ("trailing %20", p(f"{prefix}/{seg}%20"), []),
+        ("trailing %09", p(f"{prefix}/{seg}%09"), []),
+        ("trailing ?", base + f"{prefix}/{seg}?", []) if not u.query else None,
+        ("trailing %23", p(f"{prefix}/{seg}%23"), []),
+        ("trailing /*", p(f"{prefix}/{seg}/*"), []),
+        ("extension .json", p(f"{prefix}/{seg}.json"), []),
+        ("upper case", p(f"{prefix}/{seg.upper()}"), []) if seg.upper() != seg else None,
+        ("X-Original-URL", base + "/" + query, ["-H", f"X-Original-URL: {path}"]),
+        ("X-Rewrite-URL", base + "/" + query, ["-H", f"X-Rewrite-URL: {path}"]),
+        ("trusted-IP headers (all at once)", p(path),
+         [a for name in TRUSTED_IP for a in ("-H", f"{name}: 127.0.0.1")]
+         + ["-H", "Forwarded: for=127.0.0.1"]),
+        ("POST, empty body", p(path), ["-X", "POST", "-d", ""]),
+        ("HEAD", p(path), ["-I"]),
+        ("POST + X-HTTP-Method-Override: GET", p(path), ["-X", "POST", "-d", "", "-H",
+                                                        "X-HTTP-Method-Override: GET"]),
+        ("HTTP/1.0", p(path), ["--http1.0"]),
+        ("HTTP/1.1", p(path), ["--http1.1"]) if u.scheme == "https" else None,
+    ]
+    out, seen = [], set()
+    for x in v:  # a URL already ending in / makes "trailing slash" the baseline again
+        if x and (x[1], tuple(x[2])) not in seen:
+            seen.add((x[1], tuple(x[2])))
+            out.append(x)
+    return out
+
+
+def bypass(args):
+    if not args:
+        die("bypass needs a URL: whatcode bypass https://host/path [curl args]")
+    url, extra = args[0], args[1:]
+    for a in args:
+        if any(not c.isprintable() for c in a):
+            die("control characters in arguments")
+    if any(c.isspace() for c in url):
+        die(f"spaces in URL, encode them: {safe(url)}")
+    u = urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        die(f"not an http(s) URL: {safe(url)}")
+    variants = bypass_variants(url)
+    if TTY:
+        print(col("# whatcode bypass: compare each line against the baseline. Same code and size as "
+                  "the baseline: no change.", "2"))
+        print(col("# A different code or size is a lead, not a bypass: open that response.", "2"))
+        print(col("# The trusted-IP line sends all headers at once; if it changes anything, bisect.", "2"))
+    for label, target, more in variants:
+        cmd = ["curl", "-sk", "--path-as-is", "-g", "-o", "/dev/null",
+               "-w", f"%{{http_code}}\\t%{{size_download}}\\t{label}\\n"]
+        cmd += more + extra + [target]
+        print(" ".join(shlex.quote(c) for c in cmd))
+    return 0
+
+
+# ---------- output ----------
+def width():
+    return max(60, min(shutil.get_terminal_size((100, 24)).columns, 120))
+
+
+def wrap(text, indent):
+    return textwrap.fill(text, width=width(), initial_indent=" " * indent,
+                         subsequent_indent=" " * indent, break_on_hyphens=False)
+
+
+def tsv(rows):
+    for r in rows:
+        print("\t".join(safe(x, 4000) for x in r))
+
+
+def show_full(rows, expand=False):
+    for i, r in enumerate(rows):
+        kind, code, source, name, note = r
+        if kind == "header":
+            print(f"  {col(code + ':', '36')} {name}")
+            if note:
+                print(wrap(note, 4))
+            continue
+        if i:
+            print()
+        print(f"{col(code, '1;32')}  {col(name, '1')}  {col(source, '2')}")
+        if note:
+            print(wrap(note, 2))
+        subs = [c for c in CODES if c[0].startswith(code + ".")] if expand else []
+        if subs:
+            print(f"  {col('IIS substatus', '36')}{col(f' (whatcode {code}.x for notes)', '2')}")
+            w = max(len(c[0]) for c in subs)
+            for c in subs:
+                print(f"    {col(c[0].ljust(w), '32')}  {c[2]}")
+
+
+def show_compact(rows):
+    w = max(len(r[1]) for r in rows)
+    nw = max(len(r[3]) for r in rows)
+    for r in rows:
+        print(f"{col(r[1].ljust(w), '1;32')}  {r[3].ljust(nw)}  {col(r[2], '2')}")
+
+
+def show_blocks(blocks):
+    if not TTY:
+        tsv([r for b in blocks for r in b])
+        return
+    for i, b in enumerate(blocks):
+        if i:
+            print()
+        show_full(b)
+
+
+def emit(rows, compact=False, expand=False):
+    if not rows:
+        return 1
+    if not TTY:
+        tsv(rows)
+    elif compact:
+        show_compact(rows)
+    else:
+        show_full(rows, expand)
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--selftest"]:
+        return selftest()
+    if args and args[0] in ("-h", "--help") or not args and sys.stdin.isatty():
+        print(__doc__.strip())
+        return 0
+    if not args or args == ["-"]:
+        return from_stdin()
+    if args[0].lower() == "bypass":
+        return bypass(args[1:])
+    for a in args:
+        if a.startswith("-"):
+            die(f"unknown option {safe(a)} (try --help)")
+
+    results = [lookup(a) for a in args]
+    if all(r is not None for r in results):
+        rows = [x for r, _ in results for x in r]
+        if not rows:
+            print(f"whatcode: no match for {safe(' '.join(args))}", file=sys.stderr)
+            return 1
+        compact = any(c for _, c in results)
+        return emit(rows, compact=compact, expand=len(args) == 1 and not compact)
+    hits = search(args)
+    if not hits:
+        print(f"whatcode: no match for {safe(' '.join(args))}", file=sys.stderr)
+        return 1
+    return emit(hits)
+
+
+def selftest():
+    import subprocess
+    curl_v = ("* Connected\n> GET /admin HTTP/2\n> Host: x\n>\n< HTTP/2 403 \n< server: cloudflare\n"
+              "< cf-ray: 8a1b2c3d4e5f-JNB\n< set-cookie: PHPSESSID=abc; path=/\n<\n<html>403</html>\n")
+    chain = ("HTTP/1.1 301 Moved Permanently\r\nLocation: https://x/login\r\n\r\n"
+             "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nServer: Microsoft-IIS/10.0\r\n\r\n")
+    cases = [  # (args, stdin, exit, expected stdout: exact if it ends in \n, else substring)
+        (["403"], None, 0, "status\t403\tRFC 9110\tForbidden\t"),
+        (["401", "405"], None, 0, "\nstatus\t405\tRFC 9110\tMethod Not Allowed\t"),
+        (["418"], None, 0, "I'm a teapot"),
+        (["499"], None, 0, "status\t499\tnginx\tClient Closed Request\t"),
+        (["1020"], None, 0, "Cloudflare\tAccess Denied (firewall rule)"),
+        (["0"], None, 0, "status\t0\tclient\tNo Response\t"),
+        (["404.8"], None, 0, "status\t404.8\tIIS\tHidden namespace\t"),
+        (["404.x"], None, 0, "status\t404.19\tIIS\t"),
+        (["404.99"], None, 1, ""),
+        (["299"], None, 0, "status\t299\tunassigned\tUnassigned 2xx\t"),
+        (["299"], None, 0, "as 200 (OK)"),
+        (["600"], None, 1, ""),
+        (["4xx"], None, 0, "status\t451\tRFC 7725\t"),
+        (["5XX"], None, 0, "status\t520\tCloudflare\t"),
+        (["all"], None, 0, "status\t0\tclient\t"),
+        (["rate", "limit"], None, 0, "status\t429\t"),
+        (["takeover"], None, 0, "status\t502\t"),
+        (["zzqqxx"], None, 1, ""),
+        (["-x"], None, 2, ""),
+        (["403", "--bogus"], None, 2, ""),
+        (["\x1b[31mhi"], None, 1, ""),
+        (["--help"], None, 0, "Exit status"),
+        ([], curl_v, 0, "status\t403\tRFC 9110\tForbidden\t"),
+        ([], curl_v, 0, "header\tcdn\tCloudflare\tBehind Cloudflare\t"),
+        ([], curl_v, 0, "header\tset-cookie\theader\tPHPSESSID=abc\tCookie name suggests PHP.\n"),
+        (["-"], chain, 0, "header\tlocation\theader\thttps://x/login\t\n"),
+        (["-"], chain, 0, "http-ntlm-info"),
+        (["-"], chain, 0, "header\tserver\theader\tMicrosoft-IIS/10.0\t\n"),
+        ([], "no status here\n", 1, ""),
+        ([], "HTTP/1.1 200 OK\r\nServer: \x1b[31mevil\r\n\r\n", 0, "header\tserver\theader\t?[31mevil\t"),
+        (["bypass", "https://t.example/a/admin?x=1"], None, 0,
+         "curl -sk --path-as-is -g -o /dev/null -w '%{http_code}\\t%{size_download}\\tbaseline\\n' "
+         "'https://t.example/a/admin?x=1'\n"),
+        (["bypass", "https://t.example/a/admin"], None, 0, " https://t.example/a/%2e/admin\n"),
+        (["bypass", "https://t.example/a/admin"], None, 0, " https://t.example/a/%61dmin\n"),
+        (["bypass", "https://t.example/a/admin"], None, 0,
+         "-H 'X-Original-URL: /a/admin' https://t.example/\n"),
+        (["bypass", "http://t.example/admin/"], None, 0, " 'http://t.example/admin..;/'\n"),
+        (["bypass", "https://t.example/admin", "-H", "Cookie: s=1;x"], None, 0,  # extra args on every line
+         lambda out: len(out.splitlines()) > 20 and all(re.search(r"-H 'Cookie: s=1;x' '?https://t\.example/", line)
+                                                        for line in out.splitlines())),
+        (["bypass", "https://t.example/a?x=1"], None, 0,  # "a?" would repeat the baseline
+         lambda out: "trailing ?" not in out and "'https://t.example/a%23?x=1'" in out),
+        (["bypass", "http://t.example/admin/"], None, 0,
+         lambda out: "\\tbaseline\\n' http://t.example/admin/\n" in out and "trailing slash" not in out),
+        (["bypass", "https://t.example/"], None, 2, ""),
+        (["bypass", "ftp://t.example/a"], None, 2, ""),
+        (["bypass", "https://t.example/a b"], None, 2, ""),
+        (["bypass", "https://t.example/a", "\x1b]0;x\x07"], None, 2, ""),
+        (["bypass"], None, 2, ""),
+    ]
+    env = dict(os.environ, NO_COLOR="1")
+    fails = 0
+    for args, stdin, code, want in cases:
+        feed = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin.encode("latin-1")}
+        r = subprocess.run([sys.executable, os.path.abspath(__file__)] + args,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **feed)
+        out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+        if callable(want):
+            ok = r.returncode == code and want(out)
+        else:
+            ok = r.returncode == code and (want in out if want else True)
+        ok = ok and "\x1b" not in out + err
+        if not ok:
+            print(f"FAIL {safe(' '.join(args), 80)}: exit {r.returncode} (want {code})\n"
+                  f"     out {out[:300]!r}\n     err {err[:200]!r}")
+            fails += 1
+    # Data invariants: unique codes, IIS rows are substatus, no em or en dashes.
+    seen = set()
+    for c in CODES:
+        if c[0] in seen:
+            print(f"FAIL duplicate code {c[0]}")
+            fails += 1
+        seen.add(c[0])
+        if (c[1] == "IIS") != is_sub(c[0]) or any(d in "".join(c) for d in "\u2013\u2014"):
+            print(f"FAIL data row {c[0]}")
+            fails += 1
+    # Reader already gone (whatcode all | head): exit 0, no traceback.
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "all"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    if p.wait() != 0 or b"Traceback" in err:
+        print(f"FAIL closed stdout: exit {p.returncode}, err {err[-200:]!r}")
+        fails += 1
+    print(f"{len(cases) + 2} cases, {fails} failures")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    try:
+        try:
+            sys.exit(main())
+        finally:
+            sys.stdout.flush()  # a closed pipe must surface here, not at interpreter exit
+    except BrokenPipeError:  # whatcode all | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
