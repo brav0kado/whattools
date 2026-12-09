@@ -22,6 +22,7 @@ To remove a tool, delete it from `~/.local/bin`.
 |---|---|---|
 | [`whatport`](#whatport) | Bash | Port and service lookup with pentest-oriented notes |
 | [`whatnum`](#whatnum) | Python 3 | Hashcat masks for mobile phone number formats, by country |
+| [`whathash`](#whathash) | Python 3 | Identify a hash, get the hashcat mode, john format and a ready command |
 
 ### whatport
 
@@ -61,8 +62,37 @@ hashcat -a 3 -m 22000 capture.hc22000 za.hcmask
 
 Needs: Python 3, standard library only.
 
+### whathash
+
+Identifies a hash and tells you the hashcat mode and john format to crack it, with a ready-to-paste hashcat command. Covers Unix crypt (yescrypt, sha512crypt, bcrypt...), Windows/AD (NTLM, NetNTLMv1/v2, Kerberoast, AS-REP, DCC2, DPAPI), web apps, databases, network gear, WPA and the `*2john` file formats (KeePass, ZIP, RAR, 7z, PDF, Office, SSH keys...). Raw hex is ranked by how likely each algorithm is.
+
+```bash
+whathash '$2y$10$...'            # one hash (single quotes: $ and * are shell syntax)
+whathash h1 h2 h3                # several
+whathash ntds.txt                # a file: secretsdump/pwdump, /etc/shadow and user:hash lines all work
+cat dump.txt | whathash          # stdin
+whathash -m 7900                 # mode info, including the hashcat 7 to 8 renumbering
+hashcat -m $(whathash -1 "$h") hash.txt wordlist.txt   # -1 prints just the best mode
+```
+
+Extras it does on the side:
+
+- Pulls the NT hash out of secretsdump lines and the hash field out of shadow lines (locked and passwordless accounts are skipped).
+- Flags hashes of an empty password (NTLM, LM, MD5, SHA1, SHA256, SHA512), since there is nothing to crack.
+- Decodes Cisco type 7 strings, which are reversible obfuscation, not hashes.
+- Reads a JWT's `alg` and tells you whether it is crackable at all (only HS256/384/512 are).
+- Reshapes input hashcat is picky about (MySQL `*hash`, Oracle `S:`, PostgreSQL `md5`, bare CRC32).
+
+Hashcat 8 renumbered about 70 modes (Drupal7 went from 7900 to 40020, Django PBKDF2 from 10000 to 40022, and so on), and Ubuntu's apt still ships 7.x. whathash checks `hashcat --version` and gives the number for the version you have. Without hashcat installed it shows the 7.x number with the 8.x one next to it where they differ. Force one with `--hc 7` or `--hc 8`.
+
+Piped output is TSV (hash, mode, name, john format), one row per candidate. `whathash --selftest` checks every pattern against hashcat's own example hashes.
+
+Exit status: 0 identified, 1 nothing matched, 2 bad input.
+
+Needs: Python 3, standard library only. Optional: `hashcat`, for version-matched mode numbers.
+
 ## Disclaimer
 
-These are quick vibe-coded tools, written as I run into something worth automating or got tired of looking up. They work for me, but they are not polished, audited or guaranteed correct. The data (port notes, number formats) is best effort and can be out of date, so double-check anything that matters.
+These are quick vibe-coded tools, written as I run into something worth automating or got tired of looking up. They work for me, but they are not polished, audited or guaranteed correct. The data (port notes, number formats, hash patterns) is best effort and can be out of date, so double-check anything that matters.
 
 Only use them on systems and networks you own or have written permission to test.

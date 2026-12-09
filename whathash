@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""
+whathash - identify a hash and get the hashcat mode / john format to crack it.
+
+  whathash '<hash>'          identify one hash (quote it: $ and * are shell syntax)
+  whathash h1 h2 ...         several hashes
+  whathash hashes.txt        a file: secretsdump/pwdump, /etc/shadow, user:hash all fine
+  cat dump | whathash        stdin
+  whathash -1 '<hash>'       print only the best hashcat mode, for -m $(whathash -1 ...)
+  whathash -m 7900           info on a mode, incl. hashcat 7 -> 8 renumbering
+  whathash --hc 7 '<hash>'   force hashcat 7 or 8 numbering (default: detect, else show both)
+  whathash --selftest        check every pattern against its example hash
+
+Exit status: 0 identified, 1 nothing matched, 2 bad input.
+Piped output is TSV: input, mode, name, john format (one row per candidate).
+Modes, names and examples come from hashcat 7.1.2 and 8.1.0 sources; john formats
+from john-jumbo. Hashcat 8 renumbered ~70 modes (e.g. Drupal7 7900 -> 40020).
+"""
+import base64
+import binascii
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections import namedtuple
+
+H = namedtuple("H", "hc name john rx note hc8")
+
+
+def h(hc, name, john, rx, note="", hc8=None):
+    """hc = hashcat 7 mode (None if 8+ only); hc8 defaults to the 7 mode, renumbered."""
+    return H(hc, name, john, re.compile(rx, re.S), note, hc8 if hc8 else RENUM.get(hc, hc))
+
+
+# hashcat 7.1.2 -> 8.x renumbered modes (verified by identical example hashes).
+RENUM = {
+    1310: 40009, 1320: 40010, 5200: 40011, 5720: 40012, 6050: 40013, 6060: 40014, 6400: 40015,
+    6500: 40016, 6700: 40017, 7100: 40018, 7200: 40019, 7900: 40020, 9200: 40021, 10000: 40022,
+    10300: 40023, 10900: 40024, 10901: 40025, 11000: 40026, 11750: 40027, 11760: 40028,
+    11850: 40029, 11860: 40030, 11900: 40031, 12000: 40032, 12001: 40033, 12100: 40034,
+    12150: 40035, 12300: 40036, 12800: 40037, 15100: 40038, 18500: 40039, 18800: 40040,
+    19210: 40041, 20200: 40042, 20300: 40043, 20400: 40044, 20600: 40045, 20720: 40046,
+    20730: 40047, 21300: 40048, 21420: 40049, 21600: 40050, 22800: 40051, 23200: 40052,
+    24200: 40053, 26300: 40054, 28600: 40055, 29100: 40056, 32000: 40057, 32010: 40058,
+    32020: 40059, 32030: 40060, 32031: 40061, 32040: 40062, 32041: 40063, 32050: 40064,
+    32060: 40065, 32070: 40066, 32410: 40067, 32420: 40068, 32600: 40069, 32900: 40070,
+    33100: 40071, 33300: 40072, 33650: 40073, 33660: 40074, 33900: 40075, 34400: 40076,
+    34500: 40077, 35000: 40078, 72000: 73000,
+}
+
+B64C = r"[./0-9A-Za-z]"       # crypt(3) alphabet
+B64 = r"[A-Za-z0-9+/]"
+HEX = r"[0-9a-fA-F]"
+
+# Order is the ranking: when several entries match, earlier = more likely.
+# Self-describing formats come first; bare hex (ambiguous) last.
+T = [
+    # --- Unix / Linux crypt ---
+    h(None, "yescrypt", "crypt", rf"\$y\${B64C}+\${B64C}*\${B64C}{{43}}",
+      "Default /etc/shadow on current Debian/Ubuntu/Kali/Fedora. Slow by design. "
+      "hashcat 8+ only; john --format=crypt uses the system libcrypt.", hc8=36100),
+    h(None, "gost-yescrypt", "crypt", rf"\$gy\${B64C}+\${B64C}*\${B64C}{{43}}", "", hc8=36200),
+    h(None, "scrypt crypt $7$", "scrypt", rf"\$7\${B64C}+\${B64C}{{43}}", "", hc8=36300),
+    h(1800, "sha512crypt $6$", "sha512crypt",
+      rf"\$6\$(rounds=\d+\$)?{B64C}{{0,16}}\${B64C}{{86}}", "Older Linux /etc/shadow default."),
+    h(7400, "sha256crypt $5$", "sha256crypt",
+      rf"\$5\$(rounds=\d+\$)?{B64C}{{0,16}}\${B64C}{{43}}"),
+    h(500, "md5crypt $1$", "md5crypt", rf"\$1\${B64C}{{0,8}}\${B64C}{{22}}",
+      "Old Linux shadow, also Cisco IOS type 5."),
+    h(1600, "Apache apr1 MD5", "md5crypt", rf"\$apr1\${B64C}{{0,8}}\${B64C}{{22}}",
+      ".htpasswd"),
+    h(None, "WordPress bcrypt $wp$", None, rf"\$wp\$2[aby]\$\d\d\${B64C}{{53}}",
+      "WordPress 6.8+. hashcat 8+ only.", hc8=35500),
+    h(3200, "bcrypt $2*$", "bcrypt", rf"\$2[abxy]?\$\d\d\${B64C}{{53}}",
+      "Slow. Joomla 3+, Laravel, many web apps, OpenBSD."),
+    h(15100, "sha1crypt $sha1$", "sha1crypt", rf"\$sha1\$\d+\${B64C}+\${B64C}{{28}}",
+      "NetBSD / Juniper."),
+    h(None, "SunMD5", "SunMD5", rf"\$md5(,rounds=\d+)?\${B64C}*\$\$?{B64C}{{22}}",
+      "Solaris. hashcat 8+ only.", hc8=3300),
+    h(12400, "BSDi crypt", "bsdicrypt", rf"_{B64C}{{19}}"),
+
+    # --- Windows / Active Directory ---
+    h(5600, "NetNTLMv2", "netntlmv2", rf"[^:]*::[^:]*:{HEX}{{16}}:{HEX}{{32}}:{HEX}+",
+      "Responder/Inveigh capture. Not pass-the-hash material: crack it, or relay instead."),
+    h(5500, "NetNTLMv1", "netntlm", rf"[^:]*::[^:]*:{HEX}{{48}}:{HEX}{{48}}:{HEX}{{16}}",
+      "Weak: with challenge 1122334455667788 and no ESS it reduces to DES, i.e. the NT hash."),
+    h(13100, "Kerberos 5 TGS-REP etype 23", "krb5tgs", r"\$krb5tgs\$23\$.+",
+      "Kerberoast (RC4). GetUserSPNs.py / Rubeus kerberoast."),
+    h(19600, "Kerberos 5 TGS-REP etype 17", "krb5tgs-sha1", r"\$krb5tgs\$17\$.+",
+      "Kerberoast (AES128). Much slower than RC4: request RC4 if the account allows it."),
+    h(19700, "Kerberos 5 TGS-REP etype 18", "krb5tgs-sha1", r"\$krb5tgs\$18\$.+",
+      "Kerberoast (AES256). Much slower than RC4: request RC4 if the account allows it."),
+    h(18200, "Kerberos 5 AS-REP etype 23", "krb5asrep", r"\$krb5asrep\$23\$.+",
+      "AS-REP roast (no preauth). GetNPUsers.py / Rubeus asreproast."),
+    h(32100, "Kerberos 5 AS-REP etype 17", None, r"\$krb5asrep\$17\$.+"),
+    h(32200, "Kerberos 5 AS-REP etype 18", None, r"\$krb5asrep\$18\$.+"),
+    h(7500, "Kerberos 5 AS-REQ Pre-Auth etype 23", "krb5pa-md5", r"\$krb5pa\$23\$.+",
+      "Sniffed AS-REQ (Wireshark / krb2john)."),
+    h(19800, "Kerberos 5 AS-REQ Pre-Auth etype 17", "krb5pa-sha1", r"\$krb5pa\$17\$.+"),
+    h(19900, "Kerberos 5 AS-REQ Pre-Auth etype 18", "krb5pa-sha1", r"\$krb5pa\$18\$.+"),
+    h(2100, "DCC2 / MS Cache 2", "mscash2", rf"\$DCC2\$\d+#[^#]+#{HEX}{{32}}",
+      "Domain cached creds (secretsdump / lsadump::cache). Slow; not pass-the-hash material."),
+    h(15300, "DPAPI masterkey v1", "DPAPImk", r"\$DPAPImk\$1\*[12]\*.+"),
+    h(15310, "DPAPI masterkey v1 (context 3)", "DPAPImk", r"\$DPAPImk\$1\*3\*.+"),
+    h(15900, "DPAPI masterkey v2", "DPAPImk", r"\$DPAPImk\$2\*[12]\*.+"),
+    h(15910, "DPAPI masterkey v2 (context 3)", "DPAPImk", r"\$DPAPImk\$2\*3\*.+"),
+
+    # --- Web apps / frameworks ---
+    h(400, "phpass", "phpass", rf"\$[PH]\${B64C}{{31}}", "WordPress before 6.8, phpBB3."),
+    h(7900, "Drupal7", "drupal7", rf"\$S\${B64C}{{52}}"),
+    h(10000, "Django PBKDF2-SHA256", "django", rf"pbkdf2_sha256\$\d+\$[^$]+\${B64}{{43}}="),
+    h(124, "Django SHA1", None, rf"sha1\$[^$]*\${HEX}{{40}}"),
+    h(20300, "passlib pbkdf2-sha256", "pbkdf2-hmac-sha256", rf"\$pbkdf2-sha256\$\d+\$.+"),
+    h(20200, "passlib pbkdf2-sha512", "pbkdf2-hmac-sha512", rf"\$pbkdf2-sha512\$\d+\$.+"),
+    h(20400, "passlib pbkdf2-sha1", "pbkdf2-hmac-sha1", rf"\$pbkdf2\$\d+\$.+"),
+    h(34000, "Argon2", "argon2", rf"\$argon2(id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\${B64}+\${B64}+",
+      "Very slow by design; use a small, targeted wordlist."),
+    h(8900, "scrypt", None, r"SCRYPT:\d+:\d+:\d+:[^:]+:[^:]+"),
+    h(16500, "JWT (HS256/384/512)", "HMAC-SHA256",
+      r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+",
+      "Cracks the HMAC secret. john needs jwt2john output."),
+    h(101, "LDAP {SHA}", None, rf"\{{SHA\}}{B64}{{27}}="),
+    h(111, "LDAP {SSHA}", "salted-sha1", rf"\{{SSHA\}}{B64}+={{0,2}}"),
+    h(1411, "LDAP {SSHA256}", None, rf"\{{SSHA256\}}{B64}+={{0,2}}"),
+    h(1711, "LDAP {SSHA512}", "ssha512", rf"\{{SSHA512\}}{B64}+={{0,2}}"),
+
+    # --- Databases ---
+    h(300, "MySQL 4.1+ (mysql_native_password)", "mysql-sha1", rf"\*{HEX}{{40}}",
+      "hashcat wants it without the leading *."),
+    h(131, "MSSQL 2000", "mssql", rf"0x0100{HEX}{{88}}"),
+    h(132, "MSSQL 2005/2008", "mssql05", rf"0x0100{HEX}{{48}}"),
+    h(1731, "MSSQL 2012+", "mssql12", rf"0x0200{HEX}{{136}}"),
+    h(12, "PostgreSQL md5", None, rf"md5{HEX}{{32}}",
+      "hashcat wants <32 hex>:<username> (drop the md5 prefix)."),
+    h(28600, "PostgreSQL SCRAM-SHA-256", None, r"SCRAM-SHA-256\$\d+:[^$]+\$[^:]+:.+"),
+    h(112, "Oracle 11+ (S: type)", "oracle11", rf"S:{HEX}{{60}}",
+      "hashcat wants <40 hex>:<20 hex salt>."),
+
+    # --- Network devices ---
+    h(9200, "Cisco IOS type 8 $8$", "pbkdf2-hmac-sha256", rf"\$8\${B64C}{{14}}\${B64C}{{43}}"),
+    h(9300, "Cisco IOS type 9 $9$", None, rf"\$9\${B64C}{{14}}\${B64C}{{43}}"),
+    h(7000, "FortiGate (FortiOS)", "fortigate", rf"AK1{B64}{{43}}="),
+    h(26300, "FortiGate256", "fortigate256", rf"SH2{B64}+={{0,2}}"),
+
+    # --- Wi-Fi ---
+    h(22000, "WPA-PBKDF2-PMKID+EAPOL", None,
+      rf"WPA\*0[12]\*{HEX}{{32}}\*{HEX}{{12}}\*{HEX}{{12}}\*{HEX}*\*.*",
+      "hcxpcapngtool output. If the PSK might be a phone number: whatnum."),
+    h(16800, "WPA-PMKID (legacy format)", None,
+      rf"{HEX}{{32}}[*:]{HEX}{{12}}[*:]{HEX}{{12}}[*:]{HEX}+",
+      "Deprecated: convert to 22000 with hcxpcapngtool."),
+
+    # --- Files (from *2john tools) ---
+    h(13400, "KeePass KDBX 1-3", "keepass", r"\$keepass\$\*[12]\*.+", "keepass2john output."),
+    h(34300, "KeePass KDBX 4 (Argon2)", "keepass", r"\$keepass\$\*4\*\d\*.+",
+      "KDBX 4 with AES-KDF is 34301 (hashcat 8+)."),
+    h(13600, "WinZip AES", "zip", r"\$zip2\$.+", "zip2john output."),
+    h(17200, "PKZIP (compressed)", "pkzip", r"\$pkzip2?\$1\*.+",
+      "zip2john output. Uncompressed single file: 17210; multi-file: 17220/17225/17230."),
+    h(17220, "PKZIP (multi-file)", "pkzip", r"\$pkzip2?\$[2-9]\*.+",
+      "Mixed compressed/stored: 17225; checksum-only: 17230."),
+    h(13000, "RAR5", "rar5", r"\$rar5\$.+", "rar2john output."),
+    h(12500, "RAR3-hp (encrypted headers)", "rar", r"\$RAR3\$\*0\*.+"),
+    h(23800, "RAR3-p (compressed)", "rar", r"\$RAR3\$\*1\*.+", "Uncompressed: 23700."),
+    h(11600, "7-Zip", "7z", r"\$7z\$.+", "7z2john output."),
+    h(10400, "PDF 1.1-1.3 (Acrobat 2-4)", "pdf", r"\$pdf\$1\*2\*.+", "pdf2john output."),
+    h(10500, "PDF 1.4-1.6 (Acrobat 5-8)", "pdf", r"\$pdf\$[24]\*[34]\*.+"),
+    h(10600, "PDF 1.7 Level 3 (Acrobat 9)", "pdf", r"\$pdf\$5\*5\*.+"),
+    h(10700, "PDF 1.7 Level 8 (Acrobat 10-11)", "pdf", r"\$pdf\$5\*6\*.+"),
+    h(9400, "MS Office 2007", "office", r"\$office\$\*2007\*.+", "office2john output."),
+    h(9500, "MS Office 2010", "office", r"\$office\$\*2010\*.+"),
+    h(9600, "MS Office 2013+", "office", r"\$office\$\*2013\*.+"),
+    h(9700, "MS Office 97-2003 (MD5+RC4)", "oldoffice", r"\$oldoffice\$[01]\*.+"),
+    h(9800, "MS Office 97-2003 (SHA1+RC4)", "oldoffice", r"\$oldoffice\$[34]\*.+"),
+    h(22100, "BitLocker", "bitlocker", r"\$bitlocker\$[01]\$.+",
+      "bitlocker2john output: the user password hash ($0$/$1$), not the recovery key."),
+    h(None, "OpenSSH private key (bcrypt-pbkdf)", "ssh", r"\$sshng\$6\$16\$.+",
+      "Modern ssh-keygen key. hashcat 8+ only.", hc8=36800),
+    h(22921, "SSH private key ($6$, 3DES)", "ssh", r"\$sshng\$6\$8\$.+"),
+    h(22911, "SSH private key ($0$)", "ssh", r"\$sshng\$0\$.+"),
+    h(22931, "SSH private key ($1$/$3$)", "ssh", r"\$sshng\$[13]\$.+"),
+    h(22941, "SSH private key ($4$)", "ssh", r"\$sshng\$4\$.+"),
+    h(22951, "SSH private key ($5$)", "ssh", r"\$sshng\$5\$.+"),
+    h(16900, "Ansible Vault", "ansible", r"\$ansible\$.+", "ansible2john output."),
+    h(17010, "GPG (AES, SHA-1)", "gpg", r"\$gpg\$\*1\*.+", "gpg2john output."),
+    h(11300, "Bitcoin/Litecoin wallet.dat", "bitcoin", r"\$bitcoin\$.+"),
+    h(15600, "Ethereum wallet (PBKDF2)", "ethereum", r"\$ethereum\$p\*.+"),
+    h(15700, "Ethereum wallet (scrypt)", "ethereum", r"\$ethereum\$s\*.+"),
+
+    # --- Salted hex: hash:salt (specific salt lengths first) ---
+    h(11, "Joomla < 2.5.18", None, rf"{HEX}{{32}}:[0-9A-Za-z]{{32}}"),
+    h(2611, "vBulletin < 3.8.5", None, rf"{HEX}{{32}}:.{{3}}"),
+    h(2711, "vBulletin >= 3.8.5", None, rf"{HEX}{{32}}:.{{30}}"),
+    h(2811, "MyBB 1.2+ / IPB2+", None, rf"{HEX}{{32}}:(.{{5}}|.{{8}})"),
+    h(10, "md5($pass.$salt)", None, rf"{HEX}{{32}}:.+"),
+    h(20, "md5($salt.$pass)", None, rf"{HEX}{{32}}:.+"),
+    h(1100, "DCC / MS Cache", "mscash", rf"{HEX}{{32}}:.+", "If the part after : is a username."),
+    h(12, "PostgreSQL md5 (hash:user)", None, rf"{HEX}{{32}}:.+",
+      "If the part after : is a username."),
+    h(112, "Oracle 11+ (S: type)", "oracle11", rf"{HEX}{{40}}:{HEX}{{20}}"),
+    h(110, "sha1($pass.$salt)", None, rf"{HEX}{{40}}:.+"),
+    h(120, "sha1($salt.$pass)", None, rf"{HEX}{{40}}:.+"),
+    h(1410, "sha256($pass.$salt)", None, rf"{HEX}{{64}}:.+"),
+    h(1420, "sha256($salt.$pass)", None, rf"{HEX}{{64}}:.+"),
+    h(1710, "sha512($pass.$salt)", None, rf"{HEX}{{128}}:.+"),
+    h(1720, "sha512($salt.$pass)", None, rf"{HEX}{{128}}:.+"),
+    h(11500, "CRC32", None, rf"{HEX}{{8}}:{HEX}{{8}}", "hashcat format is crc:00000000."),
+    h(27900, "CRC32C", None, rf"{HEX}{{8}}:{HEX}{{8}}"),
+    h(2410, "Cisco-ASA MD5", None, rf"{B64C}{{16}}:.+"),
+
+    # --- Bare hex, by length (ambiguous: same length, different algorithm) ---
+    h(0, "MD5", "raw-md5", rf"{HEX}{{32}}"),
+    h(1000, "NTLM", "nt", rf"{HEX}{{32}}",
+      "Windows NT hash (SAM/NTDS/secretsdump). Pass-the-hash works without cracking."),
+    h(900, "MD4", "raw-md4", rf"{HEX}{{32}}"),
+    h(3000, "LM", "lm", rf"{HEX}{{32}}",
+      "Only if from an LM field. hashcat wants each 16-char half on its own line."),
+    h(100, "SHA1", "raw-sha1", rf"{HEX}{{40}}"),
+    h(300, "MySQL 4.1+ (no *)", "mysql-sha1", rf"{HEX}{{40}}", "If it came from mysql.user."),
+    h(6000, "RIPEMD-160", "ripemd-160", rf"{HEX}{{40}}"),
+    h(1300, "SHA2-224", "raw-sha224", rf"{HEX}{{56}}"),
+    h(17300, "SHA3-224", None, rf"{HEX}{{56}}"),
+    h(17700, "Keccak-224", None, rf"{HEX}{{56}}"),
+    h(1400, "SHA2-256", "raw-sha256", rf"{HEX}{{64}}"),
+    h(17400, "SHA3-256", None, rf"{HEX}{{64}}"),
+    h(17800, "Keccak-256", "raw-keccak-256", rf"{HEX}{{64}}", "Ethereum-style."),
+    h(10800, "SHA2-384", "raw-sha384", rf"{HEX}{{96}}"),
+    h(17500, "SHA3-384", None, rf"{HEX}{{96}}"),
+    h(17900, "Keccak-384", None, rf"{HEX}{{96}}"),
+    h(1700, "SHA2-512", "raw-sha512", rf"{HEX}{{128}}"),
+    h(17600, "SHA3-512", "raw-sha3", rf"{HEX}{{128}}"),
+    h(18000, "Keccak-512", "raw-keccak", rf"{HEX}{{128}}"),
+    h(6100, "Whirlpool", "whirlpool", rf"{HEX}{{128}}"),
+    h(600, "BLAKE2b-512", None, rf"\$BLAKE2\${HEX}{{128}}"),
+    h(31000, "BLAKE2s-256", None, rf"\$BLAKE2\${HEX}{{64}}"),
+    h(200, "MySQL323", "mysql", rf"{HEX}{{16}}", "MySQL before 4.1."),
+    h(3000, "LM (half)", "lm", rf"{HEX}{{16}}"),
+    h(5100, "Half MD5", None, rf"{HEX}{{16}}"),
+    h(11500, "CRC32 (bare)", None, rf"{HEX}{{8}}", "Append :00000000 for hashcat."),
+
+    # --- Weak, low-confidence shapes (anything that fits the alphabet) ---
+    h(5700, "Cisco IOS type 4", None, rf"{B64C}{{43}}"),
+    h(2400, "Cisco-PIX MD5", None, rf"{B64C}{{16}}"),
+    h(1500, "descrypt (DES Unix)", "descrypt", rf"{B64C}{{13}}", "Old Unix; max 8 char passwords."),
+]
+
+# Hashes of an empty password: worth shouting about.
+EMPTY = {
+    "31d6cfe0d16ae931b73c59d7e0c089c0": "NTLM",
+    "aad3b435b51404eeaad3b435b51404ee": "LM",
+    "aad3b435b51404ee": "LM (half)",
+    hashlib.md5(b"").hexdigest(): "MD5",
+    hashlib.sha1(b"").hexdigest(): "SHA1",
+    hashlib.sha256(b"").hexdigest(): "SHA2-256",
+    hashlib.sha512(b"").hexdigest(): "SHA2-512",
+}
+
+CISCO7_KEY = "dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
+
+# ---------- output helpers ----------
+def die(msg, code=2):
+    print(f"whathash: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+
+
+def col(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else s
+
+
+def safe(s, limit=None):
+    """Hash files are untrusted: strip control chars so a crafted line can't
+    inject terminal escape sequences."""
+    s = "".join(c if c.isprintable() else "?" for c in s)
+    if limit and len(s) > limit:
+        s = s[:limit - 3] + "..."
+    return s
+
+
+# ---------- hashcat version ----------
+def detect_hc():
+    """Major version of installed hashcat, or None."""
+    forced = os.environ.get("WHATHASH_HC")
+    if forced in ("7", "8"):
+        return int(forced)
+    if not shutil.which("hashcat"):
+        return None
+    try:
+        out = subprocess.run(["hashcat", "--version"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"v?(\d+)\.", out)
+    return int(m.group(1)) if m else None
+
+
+HC = None  # set in main()
+
+
+def mode_of(e):
+    """Mode for the detected hashcat, or None if it can't crack this at all.
+    Unknown version: lead with 7 (what Ubuntu/Debian apt ships), else the 8+ mode."""
+    if HC is None:
+        return e.hc if e.hc is not None else e.hc8
+    return e.hc if HC < 8 else e.hc8
+
+
+SHOWED_BOTH = False  # an unknown-version answer differed between 7 and 8
+
+
+def mode_str(e):
+    global SHOWED_BOTH
+    if HC is not None:
+        m = mode_of(e)
+        return f"-m {m}" if m is not None else "n/a in hashcat 7"
+    if e.hc != e.hc8:
+        SHOWED_BOTH = True
+        return f"-m {e.hc8} (hashcat 8+)" if e.hc is None else f"-m {e.hc} (8+: {e.hc8})"
+    return f"-m {e.hc}"
+
+
+# ---------- identification ----------
+def cisco7(s):
+    """Decode a Cisco type 7 'password', or None. It is reversible obfuscation, not a hash."""
+    if not re.fullmatch(r"(0\d|1[0-5])([0-9A-F]{2})+", s):
+        return None
+    seed = int(s[:2])
+    out = "".join(chr(int(s[i:i + 2], 16) ^ ord(CISCO7_KEY[(seed + i // 2 - 1) % len(CISCO7_KEY)]))
+                  for i in range(2, len(s), 2))
+    return out if out.isprintable() else None
+
+
+def jwt_note(s):
+    try:
+        head = s.split(".")[0]
+        alg = json.loads(base64.urlsafe_b64decode(head + "=" * (-len(head) % 4))).get("alg", "?")
+    except (ValueError, binascii.Error, AttributeError):
+        return None
+    if alg in ("HS256", "HS384", "HS512"):
+        return f"alg {alg}: crackable, the secret is a shared key."
+    if str(alg).lower() == "none":
+        return "alg none: unsigned token, nothing to crack."
+    return f"alg {alg}: asymmetric, not crackable. Look at alg confusion / key issues instead."
+
+
+def match(s):
+    return [e for e in T if e.rx.fullmatch(s)]
+
+
+Ident = namedtuple("Ident", "hash hits notes user kind")
+
+
+def unwrap(s):
+    """Pull the crackable hash out of a known line layout.
+    -> (hash, user, kind, notes, matches_or_None); matches None = not decided yet."""
+    # secretsdump / pwdump: user:rid:LM:NT:::
+    m = re.fullmatch(rf"([^:]*):(\d+):({HEX}{{32}}):({HEX}{{32}}):::.*", s)
+    if m:
+        user, _, lm, nt = m.groups()
+        notes = ["pwdump/secretsdump line: NT hash extracted."]
+        if lm.lower() != "aad3b435b51404eeaad3b435b51404ee":
+            notes.append(f"LM hash present too ({lm}): crack that first, it's trivial.")
+        return nt, user, "pwdump", notes, [e for e in match(nt) if e.hc == 1000]
+
+    # /etc/shadow: user:hash:lastchg:min:max:warn:inactive:expire:
+    m = re.fullmatch(r"([^:]+):([^:]*):(\d*):(\d*):(\d*):(\d*):(\d*):(\d*):?.*", s)
+    if m:
+        user, pw = m.group(1), m.group(2)
+        bare = pw.lstrip("!*")
+        if not bare or len(bare) < 4:
+            return pw, user, "shadow", [f"shadow line for {user}: no password set or locked."], []
+        notes = ["/etc/shadow line: hash field extracted."]
+        if bare != pw:
+            notes.append("account locked (leading ! or *), the hash is still crackable.")
+        return bare, user, "shadow", notes, match(bare)
+
+    # user:hash, the hashcat --username layout. Only when the whole line is no
+    # hash itself, and the left side isn't hex (that would be hash:salt).
+    if ":" in s and not match(s):
+        user, rest = s.split(":", 1)
+        sub = match(rest)
+        if sub and not re.fullmatch(HEX + "+", user):
+            return rest, user, "user", ["user:hash line: hashcat needs --username."], sub
+
+    # base64 of a raw digest (LDAP dumps, some configs)
+    if re.fullmatch(rf"{B64}{{20,}}={{0,2}}", s) and len(s) % 4 == 0 and not match(s):
+        raw_bytes = base64.b64decode(s)
+        if len(raw_bytes) in (16, 20, 28, 32, 48, 64):
+            hx = raw_bytes.hex()
+            return hx, None, "b64", [f"base64 of a {len(raw_bytes)}-byte digest, as hex: {hx}"], None
+
+    return s, None, "plain", [], None
+
+
+def identify(raw):
+    s, user, kind, notes, hits = unwrap(raw.strip())
+    if hits is None:
+        hits = match(s)
+
+    dec = cisco7(s)
+    if dec is not None:
+        notes.insert(0, f"Cisco type 7 (reversible, not a hash): decodes to {dec!r}")
+    if s.lower() in EMPTY:
+        notes.insert(0, f"This is the {EMPTY[s.lower()]} hash of an EMPTY password.")
+    if hits and hits[0].hc8 == 16500:
+        n = jwt_note(s)
+        if n:
+            notes.append(n)
+    return Ident(s, hits, notes, user, kind)
+
+
+def hc_input(e, s, user=None):
+    """The hash reshaped the way hashcat's parser wants it, for this entry."""
+    if e.hc == 300 and s.startswith("*"):
+        return s[1:]
+    if e.hc == 12 and s.startswith("md5"):
+        return f"{s[3:]}:{user or 'USERNAME'}"
+    if e.hc == 112 and s.startswith("S:"):
+        return f"{s[2:42]}:{s[42:]}"
+    if e.hc == 11500 and ":" not in s:
+        return s + ":00000000"
+    return s
+
+
+# ---------- rendering ----------
+def wordlist():
+    for p in ("/usr/share/wordlists/rockyou.txt", "/usr/share/wordlists/rockyou.txt.gz"):
+        if os.path.exists(p):
+            return p
+    return "rockyou.txt"
+
+
+def hc_cmd(e, target, username=False):
+    m = mode_of(e)
+    if m is None:
+        return None
+    user = " --username" if username else ""
+    return f"hashcat -m {m}{user} {target} {wordlist()}"
+
+
+def show_one(raw):
+    r = identify(raw)
+    print(col(safe(raw.strip(), 100), "1"))
+    for n in r.notes:
+        loud = "EMPTY" in n or "Cisco type 7" in n
+        print(col(f"  ! {safe(n)}", "1;33" if loud else "33"))
+    if not r.hits:
+        if not r.notes:
+            print(col("  no known format matched", "31"))
+        print()
+        return
+    if len(r.hits) > 1:
+        print(col(f"  {len(r.hits)} candidates, most likely first:", "2"))
+    for e in r.hits:
+        john = f"john: {e.john}" if e.john else "john: -"
+        print(f"  {col(f'{mode_str(e):<22}', '1;32')} {e.name:<36} {col(john, '36')}")
+        if e.note:
+            print(col(f"  {'':<22} {e.note}", "2"))
+    top = r.hits[0]
+    if any("EMPTY" in n for n in r.notes):
+        print(col("\n  nothing to crack: the password is empty.", "1;33"))
+        print()
+        return
+    if any("not crackable" in n or "nothing to crack" in n for n in r.notes):
+        print()
+        return
+    target = hc_input(top, r.hash, r.user)
+    if len(target) > 200:
+        cmd = hc_cmd(top, "hash.txt")
+        hint = "   (save the hash to hash.txt)"
+    else:
+        cmd, hint = hc_cmd(top, shlex.quote(target)), ""
+    if cmd:
+        print(col(f"\n  {safe(cmd)}{hint}", "2"))
+    elif top.john:
+        print(col(f"\n  needs hashcat 8+, or: john --format={top.john} hash.txt", "2"))
+    print()
+
+
+def file_cmd(e, kinds, target):
+    """Command for a whole file whose lines are all identified as e."""
+    if "pwdump" in kinds:
+        return f"cut -d: -f1,4 {target} > nt.txt && {hc_cmd(e, 'nt.txt', True)}"
+    if "shadow" in kinds:
+        return (f"awk -F: '$2 ~ /^[!*]*\\$/ {{sub(/^[!*]+/, \"\", $2); print $1\":\"$2}}' "
+                f"{target} > h.txt && {hc_cmd(e, 'h.txt', True)}")
+    if "b64" in kinds:
+        return f"(base64 digests: convert to hex first) {hc_cmd(e, 'hex.txt')}"
+    return hc_cmd(e, target, "user" in kinds)
+
+
+def show_file(label, lines):
+    groups, unknown, locked = {}, [], 0
+    for n, line in lines:
+        r = identify(line)
+        if not r.hits:
+            if r.kind == "shadow":
+                locked += 1
+            else:
+                unknown.append((n, line, r.notes))
+            continue
+        g = groups.setdefault(r.hits[0], {"n": 0, "empty": 0, "kinds": set()})
+        g["n"] += 1
+        g["empty"] += any("EMPTY" in x for x in r.notes)
+        g["kinds"].add(r.kind)
+    print(col(f"{safe(label)}: {len(lines)} lines", "1"))
+    target = shlex.quote(label) if label != "stdin" else "hashes.txt"
+    for e, g in sorted(groups.items(), key=lambda kv: -kv[1]["n"]):
+        extra = f"  {g['empty']} EMPTY password(s)" if g["empty"] else ""
+        print(f"  {g['n']:>6}  {e.name:<36} {col(mode_str(e), '1;32')}{col(extra, '1;33')}")
+        if mode_of(e) is not None:
+            print(col(f"          {safe(file_cmd(e, g['kinds'], target))}", "2"))
+    if locked:
+        print(col(f"  {locked:>6}  shadow accounts with no password / locked (skipped)", "2"))
+    for n, line, notes in unknown[:10]:
+        why = notes[0] if notes else "no known format"
+        print(col(f"  line {n}: {safe(line, 60)}  ({safe(why)})", "31"))
+    if len(unknown) > 10:
+        print(col(f"  ... {len(unknown) - 10} more unmatched lines", "31"))
+    if label == "stdin" and groups:
+        print(col("  (commands assume the input was saved as hashes.txt)", "2"))
+    print()
+
+
+def show_tsv(raw):
+    r = identify(raw)
+    for e in r.hits:
+        m = mode_of(e)
+        print("\t".join([safe(r.hash), "" if m is None else str(m), e.name, e.john or ""]))
+
+
+def mode_info(arg):
+    try:
+        n = int(arg)
+    except ValueError:
+        die(f"-m needs a number, got {arg!r}")
+    old = {v: k for k, v in RENUM.items()}
+    if n in RENUM:
+        print(f"-m {n} is hashcat 7 numbering. In hashcat 8+ it is -m {RENUM[n]}.")
+    elif n in old:
+        print(f"-m {n} is hashcat 8 numbering. In hashcat 7 it was -m {old[n]}.")
+    es = [e for e in T if n in (e.hc, e.hc8)]
+    if not es:
+        print(f"-m {n} is not in whathash's table. Try: hashcat --hash-info -m {n}")
+        return
+    e = es[0]
+    print(f"{e.name}   {mode_str(e)}   john: {e.john or '-'}")
+    if e.note:
+        print(f"  {e.note}")
+    if e.hc8 in EX:
+        print(f"  example: {EX[e.hc8]}")
+
+
+# Examples: hashcat's own self-test hashes (ST_HASH in src/modules, MIT license),
+# keyed by hashcat 8 mode. Long ones are cut, which is fine for prefix patterns.
+EX = {
+    0: '8743b52063cd84097a65d1633f5c74f5',
+    10: '3d83c8e717ff0e7ecfe187f088d69954:343141',
+    11: 'b78f863f2c67410c41e617f724e22f34:89384528665349271307465505333378',
+    12: '93a8cf6a7d43e3b5bcd2dc6abb3e02c6:27032153220030464358344758762807',
+    20: '57ab8499d08c59a7211c77f557bf9425:4247',
+    100: 'b89eaac7e61417341b710b727768294d0e6a277b',
+    101: '{SHA}uJ6qx+YUFzQbcQtyd2gpTQ5qJ3s=',
+    110: '848952984db93bdd2d0151d4ecca6ea44fcf49e3:30007548152',
+    111: '{SSHA}FLzWcQqyle6Mo7NvrwXCMAmRzXQxNjYxMTYzNw==',
+    112: '63ec5f6113843f5d229e2d49c068d983a9670d02:57677783202322766743',
+    120: 'a428863972744b16afef28e0087fc094b44bb7b1:465727565',
+    124: 'sha1$fe76b$02d5916550edf7fc8c886f044887f4b1abf9b013',
+    131: '0x0100778883860000000000000000000000000000000000000000eda3604e067a06f2732b05b9cb90b8a710996939',
+    132: '0x010045083578bf13a6e30ca29c40e540813772754d54a5ffd325',
+    200: '7196759210defdc0',
+    300: 'fcf7c1b8749cf99d88e5f34271d636178fb5d130',
+    400: '$P$946647711V1klyitUYhtB8Yw5DMA/w.',
+    500: '$1$38652870$DUjsu4TTlTsOe/xxZ05uf/',
+    600: '$BLAKE2$296c269e70ac5f0095e6fb47693480f0f7b97ccd0307f5c3bfa4df8f5ca5c9308a0e7108e80a0a9c0ebb715e8b7109b072046c6cd5e155b4cfd2f27216283b1e',
+    900: 'afe04867ec7a3845145579a95f72eca7',
+    1000: 'b4b9b02e6f09a9bd760f388b67351e2b',
+    1100: 'c896b3c6963e03c86ade3a38370bbb09:54161084332',
+    1300: 'e4fa1555ad877bf0ec455483371867200eee89550a93eff2f95a6198',
+    1400: '127e6fbfe24a750e72930c220a8e138275656b8e5d8f48a98c3c92df2caba935',
+    1410: '5bb7456f43e3610363f68ad6de82b8b96f3fc9ad24e9d1f1f8d8bd89638db7c0:12480864321',
+    1411: '{SSHA256}L5Wk0zPY2lmoR5pH20zngq37KkxFwgTquEhx95rxfVk3Ng==',
+    1420: '816d1ded1d621873595048912ea3405d9d42afd3b57665d9f5a2db4d89720854:36176620',
+    1500: '24leDr0hHfb3A',
+    1600: '$apr1$62722340$zGjeAwVP2KwY6MtumUI1N/',
+    1700: '82a9dda829eb7f8ffe9fbe49e45d47d2dad9664fbb7adf72492e3c81ebd3e29134d9bc12212bf83c6840f10e8246b9db54a4859b7ccd0123d86e5872c1e5082f',
+    1710: '3f749c84d00c6f94a6651b5c195c71dacae08f3cea6fed760232856cef701f7bf60d7f38a587f69f159d4e4cbe00435aeb9c8c0a4927b252d76a744e16e87e91:388026522082',
+    1711: '{SSHA512}Bz8w5q6qEtB1Nnc8b1jfTvTXVTwohWag33oghQGOtLChnkZTw/cuJaHQlLJEI3AWKZGCRyLA6Phujdxo+is7AjA2MDcyNjY1Mg==',
+    1720: 'efc5dd0e4145970917abdc311e1d4e23ba0afa9426d960cb28569f4d585cb031af5c936f57fbcb0a08368a1b302573cf582100d40bd7c632f3d8aecd1a1a8eb1:812',
+    1731: '0x02003788006711b2e74e7d8cb4be96b1d187c962c5591a02d5a6ae81b3a4a094b26b7877958b26733e45016d929a756ed30d0a5ee65d3ce1970f9b7bf946e705c595f07625b1',
+    1800: '$6$72820166$U4DVzpcYxgw7MVVDGGvB2/H5lRistD5.Ah4upwENR5UtffLR4X4SxSzfREv8z6wVl0jRFX40/KnYVvK4829kD1',
+    2100: '$DCC2$10240#6848#e2829c8af2232fa53797e2f0e35e4626',
+    2400: 'dRRVnUmUHXOTt9nk',
+    2410: 'YjDBNr.A0AN7DA8s:4684',
+    2611: '28f9975808ae2bdc5847b1cda26033ea:308',
+    2711: '0844fbb2fdeda31884a7a45ec2010bb6:324410183853308365427804872426',
+    2811: '022f7e02b3314f7d0968f73c00ba759f:67588',
+    3000: '299bd128c1101fd6',
+    3200: '$2a$05$MBCzKhG1KhezLh.0LRa0Kuw12nLJtpHy6DIaU.JAnqJUDYspHC.Ou',
+    3300: '$md5,rounds=904$4ol8A9yh$$DrANxVf9omze48HtDkwHQ0',
+    5100: '8743b52063cd8409',
+    5500: '::5V4T:ada06359242920a500000000000000000000000000000000:0556d5297b5daa70eaffde82ef99293a3f3bb59b7c9704ea:9c23f6c094853920',
+    5600: '0UL5G37JOI0SX::6VB1IS0KA74:ebe1afa18b7fbfa6:aab8bf8675658dd2a939458a1077ba08:010100000000000031c8aa092510945398b9f7b7dde1a9fb00000000f7876f2b04b700',
+    5700: '2btjjy78REtmYkkW0csHUbJZOstRXoWdX1mGrmmfeHI',
+    6000: '012cb9b334ec1aeb71a9c8ce85586082467f7eb6',
+    6100: '7ca8eaaaa15eaa4c038b4c47b9313e92da827c06940e69947f85bc0fbef3eb8fd254da220ad9e208b6b28f6bb9be31dd760f1fdb26112d83f87d96b416a4d258',
+    7000: 'AK1FCIhM0IUIQVFJgcDFwLCMi7GppdwtRzMyDpFOFxdpH8=',
+    7400: '$5$7777657035274252$XftMj84MW.New1/ViLY5V4CM4Y7EBvfETaZsCW9vcJ8',
+    7500: '$krb5pa$23$user$realm$salt$5cbb0c882a2b26956e81644edbdb746326f4f5f0e947144fb3095dffe4b4b03e854fc1d631323632303636373330383333353630',
+    8900: 'SCRYPT:16384:8:1:OTEyNzU0ODg=:Cc8SPjRH1hFQhuIPCdF51uNGtJ2aOY/isuoMlMUsJ8c=',
+    9300: '$9$87023684531115$phio0TBQwaO7KZ8toQFyGFyDvyOzidaypRWN0uKX0hU',
+    9400: '$office$*2007*20*128*16*18410007331073848057180885845227*944c70a5ee6e5ab2a6a86ff54b5f621a*e6650f1f2630c27fd8fc0f5e56e2e01f99784b9f',
+    9500: '$office$*2010*100000*128*16*34170046140146368675746031258762*de5bc114991bb3a5679a6e24320bdb09*1b72a4ddffba3dcd5395f6a5ff75b126cb832b733c298e86162028ca47a235a9',
+    9600: '$office$*2013*100000*256*16*67805436882475302087847656644837*0c392d3b9ca889656d1e615c54f9f3c9*612b79e33b96322c3253fc8a0f314463cd76bc4efe1352f7efffca0f374f7e4b',
+    9700: '$oldoffice$0*55045061647456688860411218030058*e7e24d163fbd743992d4b8892bf3f2f7*493410dbc832557d3fe1870ace8397e2',
+    9800: '$oldoffice$3*83328705222323020515404251156288*2855956a165ff6511bc7f4cd77b9e101*941861655e73a09c40f7b1e9dfd0c256ed285acd',
+    10400: '$pdf$1*2*40*-1*0*16*01221086741440841668371056103222*32*27c3fecef6d46a78eb61b8b4dbc690f5f8a2912bbb9afc842c12d79481568b74*32*0000000000000000000000000000000000000000000000000000000000000000',
+    10500: '$pdf$2*3*128*-4*1*16*62888255846156252261477183186121*32*6879919b1afd520bd3b7dbcc0868a0a500000000000000000000000000000000*32*0000000000000000000000000000000000000000000000000000000000000000',
+    10600: '$pdf$5*5*256*-1028*1*16*28562274676426582441147358074521*127*a3aab04cff2c536118870976d768f1fdd445754d6b2dd81fba10bb6e742',
+    10700: '$pdf$5*6*256*-1028*1*16*62137640825124540503886403748430*127*0391647179352257f7181236ba371e540c2dbb82fac1c462313eb58b772',
+    10800: '07371af1ca1fca7c6941d2399f3610f1e392c56c6d73fddffe38f18c430a2817028dae1ef09ac683b62148a2c8757f42',
+    11300: '$bitcoin$96$c265931309b4a59307921cf054b4ec6b6e4554369be79802e94e16477645777d948ae1d375191831efc78e5acd1f0443$16$80172140',
+    11500: 'c762de4a:00000000',
+    11600: '$7z$0$14$0$$11$33363437353138333138300000000000$2365089182$16$12$d00321533b483f54a523f624a5f63269',
+    12400: '_GW..8841inaTltazRsQ',
+    12500: '$RAR3$*0*45109af8ab5f297a*adbf6c5385d7a40373e8f77d7b89d317',
+    13000: '$rar5$16$38466361001011015181344360681307$15$00000000000000000000000000000000$8$cc7a30583e62676a',
+    13100: '$krb5tgs$23$*user$realm$test/spn*$b548e10f5694ae018d7ad63c257af7dc$35e8e45658860bc31a859b41a08989265f4ef8afd75652ab4d7a3',
+    13400: '$keepass$*2*24569*0*c40432355cce7348c48053ceea0a28e7d18859c4ea47e3a799c6300861f64b95*265dafcc42e1537ff42e97e1e283c700141',
+    13600: '$zip2$*0*1*0*0675369741458183*5dc5*0**36b85538918416712640*$/zip2$',
+    15300: '$DPAPImk$1*1*S-15-21-466364039-425773974-453930460-1925*des3*sha1*24000*b038489dee5ad04e3e3cab4d957258b5*208*cb9b5b7d96a',
+    15310: '$DPAPImk$1*3*S-15-21-407415836-404165111-436049749-1915*des3*sha1*14825*3e86e7d8437c4d5582ff668a83632cb2*208*96ad763b59e',
+    15600: '$ethereum$p*1024*38353131353831333338313138363430*a8b4dfe92687dbc0afeb5dae7863f18964241e96b264f09959903c8c924583fc*0a9252861d1e235994ce33dbca91c98231764d8ecb4950015a8ae20d6415b986',
+    15700: '$ethereum$s*262144*8*1*3134313837333434333838303231333633373433323633373534333136363537*73da7f80ec3bd4f2a128c3a815cfb4d576ecb1a9b47024c902e62ea926f7795b*910e0f8dc1f7ba41959e1089bb769f3e919109591913cc33ba03953d7a905efd',
+    15900: '$DPAPImk$2*1*S-15-21-439882973-489230393-482956683-1522*aes256*sha512*12900*79f7ca399f2626e21aad108c3922af7c*288*c47bc8a',
+    15910: '$DPAPImk$2*3*S-15-21-464497560-472124119-475628788-1088*aes256*sha512*13450*685165fdb6d0627a15100215ec331ed8*288*7e1ea6f',
+    16500: 'eyJhbGciOiJIUzI1NiJ9.eyIzNDM2MzQyMCI6NTc2ODc1NDd9.f1nXZ3V_Hrr6ee-AFCTLaHRnrkiKmio2t3JqwL32guY',
+    16800: '2582a8281bf9d4308d6f5731d0e61c61:4604ba734d4e:89acf0e761f4:ed487162465a774bfba60eb603a39f3a',
+    16900: '$ansible$0*0*6b761adc6faeb0cc0bf197d3d4a4a7d3f1682e4b169cae8fa6b459b3214ed41e*426d313c5809d4a80a4b9bc7d4823070*d8bad190c7fbc7c3cb1c60a27abfb0ff59d6fb73178681c7454d94a0f56a4360',
+    17010: '$gpg$*1*348*1024*8833fa3812b5500aa9eb7e46febfa31a0584b7e4a5b13c198f5c9b0814243895cce45ac3714e79692fb5a130a1c943b9130315c',
+    17200: '$pkzip2$1*1*2*0*e3*1c5*eda7a8de*0*28*8*e3*eda7*5096*a9fc1f4e951c8fb3031a6f903e5f4e3211c8fdc4671547bf77f6f682afbfcc7475d8',
+    17220: '$pkzip2$3*1*1*0*8*24*a425*8827*d1730095cd829e245df04ebba6c52c0573d49d3bbeab6cb385b7fa8a28dcccd3098bfdd7*1*0*8*24*2a74*88',
+    17300: '412ef78534ba6ab0e9b1607d3e9767a25c1ea9d5e83176b4c2817a6c',
+    17400: 'd60fcf6585da4e17224f58858970f0ed5ab042c3916b76b0b828e62eaf636cbd',
+    17500: '983ba28532cc6320d04f20fa485bcedb38bddb666eca5f1e5aa279ff1c6244fe5f83cf4bbf05b95ff378dd2353617221',
+    17600: '7c2dc1d743735d4e069f3bda85b1b7e9172033dfdd8cd599ca094ef8570f3930c3f2c0b7afc8d6152ce4eaad6057a2ff22e71934b3a3dd0fb55a7fc84a53144e',
+    17700: 'e1dfad9bafeae6ef15f5bbb16cf4c26f09f5f1e7870581962fc84636',
+    17800: '203f88777f18bb4ee1226627b547808f38d90d3e106262b5de9ca943b57137b6',
+    17900: '5804b7ada5806ba79540100e9a7ef493654ff2a21d94d4f2ce4bf69abda5d94bf03701fe9525a15dfdc625bfbd769701',
+    18000: '2fbf5c9080f0a704de2e915ba8fdae6ab00bbc026b2c1c8fa07da1239381c6b7f4dfd399bf9652500da723694a4c719587dd0219cb30eabe61210a8ae4dc0b03',
+    18200: '$krb5asrep$23$user@domain.com:3e156ada591263b8aab0965f5aebd837$007497cb51b6c8116d6407a782ea0e1c5402b17db7afa6b05a6d30ed1',
+    19600: '$krb5tgs$17$srv_http$synacktiv.local$849e31b3db1c1f203fa20b85$948690f5875125348286ad3346d27b43eaabc71896b620c16de7ddcdbd',
+    19700: '$krb5tgs$18$srv_http$synacktiv.local$16ce51f6eba20c8ee534ff8a$57d07b23643a516834795f0c010da8f549b7e65063e5a367ca9240f9b8',
+    19800: '$krb5pa$17$hashcat$HASHCATDOMAIN.COM$a17776abe5383236c58582f515843e029ecbff43706d177651b7b6cdb2713b17597ddb35b1c9c470c281589fd1d51cca125414d19e40e333',
+    19900: '$krb5pa$18$hashcat$HASHCATDOMAIN.COM$96c289009b05181bfd32062962740b1b1ce5f74eb12e0266cde74e81094661addab08c0c1a178882c91a0ed89ae4e0e68d2820b9cce69770',
+    22000: 'WPA*01*4d4fe7aac3a2cecab195321ceb99a7d0*fc690c158264*f4747f87f9f4*686173686361742d6573736964***',
+    22100: '$bitlocker$1$16$6f972989ddc209f1eccf07313a7266a2$1048576$12$3a33a8eaff5e6f81d907b591$60$316b0f6d4cb445fb056f0e3e0633c413526ff4481bbf588917b70a4e8f8075f5ceb45958a800b42cb7ff9b7f5e17c6145bf8561ea86f52d3592059fb',
+    22911: '$sshng$0$8$7532262427635482$1224$e1b1690703b83fd0ab6677c89a00dfce57fc2f345ebd2b2993bf0d8bb267449d08839213dc234dd23c7a181',
+    22921: '$sshng$6$8$7620048997557487$1224$13517a1204dc69528c474ef5cbb02d548698771f2a607c04ea54eb92f13dedba0f2185d2884b4db0c95ce64',
+    22931: '$sshng$1$16$14987802644369864387956120434709$1232$ffa56007ed83e49fdc439c776a9dec9656521385073bf71931a2c6503c93917e560cc9',
+    22941: '$sshng$4$16$01684556100059289727957814500256$1232$b04d45fdfdf02a9ca91cbc9c53f9e59956822c72c718929aca9251cffd9ac48e48c490',
+    22951: '$sshng$5$16$52935050547964524511665675049973$1232$febee392e88cea0086b3cdefd3efec8aedb6011ca4ca9884ef9776d09559109c328fd4',
+    23800: '$RAR3$*1*ad56eb40219c9da2*834064ce*32*13*1*eb47b1abe17a1a75bce6c92ab1cef3f4126035ea95deaf08b3f32a0c7b8078e1*33',
+    27900: '5e23d60f:00000000',
+    31000: '$BLAKE2$2c719b484789ad5f6fc1739012182169b25484af156adc91d4f64f72400e574a',
+    32100: '$krb5asrep$17$user$EXAMPLE.COM$a419c4030e555734b06c2629$c09a1421f96eb126c757a4b87830381f142477d9a85b2beb3093dbfd44f38ddb',
+    32200: '$krb5asrep$18$user$EXAMPLE.COM$aa4c494f520b27873a4de8f7$ebc9976a77f62e8ccca02d43d68bafcc66a81fcbb44a336b00ce401982f32975',
+    34000: '$argon2id$v=19$m=65536,t=3,p=1$FBMjI4RJBhIykCgol1KEJA$2ky5GAdhT1kH4kIgPN/oERE3Taiy43vNN70a3HpiKQU',
+    34300: '$keepass$*4*2*ef636ddf*67108864*19*2*e4e48422ecb07da38401597150a7326fdd1519007b28c306c6e7418fb8ed29cb*af527945ec56bbb37f',
+    35500: '$wp$2y$10$lzlQrRRhLSjz486bA9CKHuZRPoKz4uviT251Sq/r5OzKUBbrXwnQW',
+    36100: '$y$j9T$oJqQoBLMgF5$77xERSZazujSxPgj6nYmzH5r0O2HelZJUyfW.ta7vxD',
+    36200: '$gy$j9T$HtyOX9cwJ2Dh8LlJV8IJ30$ZCSJt69pE/HLXFfIuxukRc2PlNla.tbqJxUHCp/WHVD',
+    36300: '$7$C6..../....nRiFmykMMn62$SxIhqyA0SkQFM1dimuhCTqWH4zlIFIvfF.1IzSL.Rb/',
+    36800: '$sshng$6$16$89b7dac5965613fa4f2faf9284983843$274$6f70656e7373682d6b65792d7631000000000a6165733235362d6374720000000662637',
+    40020: '$S$C20340258nzjDWpoQthrdNTR02f0pmev0K/5/Nx80WSkOQcPEQRh',
+    40021: '$8$84486783037343$pYNyVrtyMalQrZLxRi7ZLQS1Fl.jkYCgASUi5P8JNb2',
+    40022: 'pbkdf2_sha256$10000$1135411628$bFYX62rfJobJ07VwrUMXfuffLfj2RDM2G6/BrTrUWkE=',
+    40038: '$sha1$20000$75552156$HhYMDdaEHiK3eMIzTldOFPnw.s2Q',
+    40042: '$pbkdf2-sha512$25000$LyWE0HrP2RsjZCxlDGFMKQ$1vC5Ohk2mCS9b6akqsEfgeb4l74SF8XjH.SljXf3dMLHdlY1GK9ojcCKts6/asR4aPqBmk74nCDddU3tvSCJvw',
+    40043: '$pbkdf2-sha256$29000$x9h7j/Ge8x6DMEao1VqrdQ$kra3R1wEnY8mPdDWOpTqOTINaAmZvRMcYd8u5OBQP9A',
+    40044: '$pbkdf2$131000$r5WythYixPgfQ2jt3buXcg$8Kdr.QQEOaZIXNOrrru36I/.6Po',
+    40054: 'SH2lpcpFXM5QRlWYwY5vL9+5svfYyb+c79qENpxEoB3NtZpVxKwHjuq/9TH88U=',
+    40055: 'SCRAM-SHA-256$4096:IKfxzJ8Nq4PkLJCfgKcPmA==$iRw3qwTp18uaBnsTOEExbtgWdKeBMbSSnZvqD4sdqLQ=:hPciC1CcnBna3szR8Mf3MVc8t0W7QPbIHoMMrh4zRV0=',
+}
+
+
+def selftest():
+    md5pw = "5f4dcc3b5aa765d61d8327deb882cf99"  # md5("password")
+    cases = [  # (input, hashcat 8 mode expected among candidates or None, note substring)
+        ("*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19", 300, ""),
+        ("md5" + md5pw, 12, ""),
+        ("S:63ec5f6113843f5d229e2d49c068d983a9670d0257677783202322766743", 112, ""),
+        ("c762de4a", 11500, ""),
+        (md5pw, 3000, ""),
+        ("Administrator:500:aad3b435b51404eeaad3b435b51404ee:"
+         "31d6cfe0d16ae931b73c59d7e0c089c0:::", 1000, "EMPTY"),
+        ("svc:1105:e52cac67419a9a224a3b108f3fa6cb6d:8846f7eaee8fb117ad06bdd830b7586c:::",
+         1000, "LM hash present"),
+        (f"root:{EX[36100]}:19700:0:99999:7:::", 36100, "shadow"),
+        (f"bob:!{EX[1800]}:19700:0:99999:7:::", 1800, "locked"),
+        ("daemon:*:19700:0:99999:7:::", None, "no password"),
+        ("bob:" + md5pw, 0, "--username"),
+        (base64.b64encode(bytes.fromhex(md5pw)).decode(), 0, "base64"),
+        (EX[16500], 16500, "crackable"),
+        ("0822455D0A16", None, "'cisco'"),
+        (hashlib.md5(b"").hexdigest(), 0, "EMPTY"),
+    ]
+    fails = 0
+    by_mode = {}
+    for e in T:
+        by_mode.setdefault(e.hc8, []).append(e)
+    for m, es in by_mode.items():
+        ex = EX.get(m)
+        if ex is None:
+            print(f"FAIL no example {m:>6} {es[0].name}")
+        elif not any(e.rx.fullmatch(ex) for e in es):
+            print(f"FAIL pattern    {m:>6} {es[0].name}: {ex[:60]}")
+        elif m not in [x.hc8 for x in identify(ex).hits]:
+            print(f"FAIL identify   {m:>6} {es[0].name}")
+        else:
+            continue
+        fails += 1
+    for inp, want, note in cases:
+        r = identify(inp)
+        got = [x.hc8 for x in r.hits]
+        if want is None and got or want is not None and want not in got \
+                or note and not any(note in n for n in r.notes):
+            print(f"FAIL case {inp[:50]}: modes {got[:5]}, notes {r.notes}")
+            fails += 1
+    shapes = [EX.get(e.hc8, "") for e in T] + [identify(c[0]).hash for c in cases]
+    untested = [e for e in T if not any(e.rx.fullmatch(s) for s in shapes)]
+    for e in untested:
+        print(f"note: no sample for the shape of {e.name} ({e.hc8})")
+    print(f"{len(T)} entries, {len(by_mode)} modes, {len(cases)} cases, {fails} failures")
+    sys.exit(1 if fails else 0)
+
+
+def read_lines(path):
+    with open(path, errors="replace") as f:
+        return [(i, l.rstrip("\r\n")) for i, l in enumerate(f, 1)
+                if l.strip() and not l.lstrip().startswith("#")]
+
+
+def main():
+    global HC
+    args = sys.argv[1:]
+    top_only = False
+    if "--hc" in args:
+        i = args.index("--hc")
+        if i + 1 >= len(args) or args[i + 1] not in ("7", "8"):
+            die("--hc needs 7 or 8")
+        os.environ["WHATHASH_HC"] = args[i + 1]
+        del args[i:i + 2]
+    HC = detect_hc()
+
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    if args and args[0] == "--selftest":
+        return selftest()
+    if args and args[0] in ("-m", "--mode"):
+        if len(args) != 2:
+            die("usage: whathash -m <mode>")
+        return mode_info(args[1])
+    if args and args[0] in ("-1", "--top"):
+        top_only = True
+        args = args[1:]
+
+    # Inputs: files, literal hashes, or stdin.
+    inputs = []  # (label, [(lineno, text)])
+    if not args:
+        if sys.stdin.isatty():
+            if top_only:
+                die("-1 takes exactly one hash")
+            print(__doc__.strip())
+            return
+        inputs.append(("stdin", [(i, l.rstrip("\r\n")) for i, l in enumerate(sys.stdin, 1)
+                                 if l.strip() and not l.lstrip().startswith("#")]))
+    for a in args:
+        if os.path.isfile(a):
+            inputs.append((a, read_lines(a)))
+        else:
+            inputs.append((None, [(0, a)]))
+
+    if top_only:
+        lines = [l for _, ls in inputs for _, l in ls]
+        if len(lines) != 1:
+            die("-1 takes exactly one hash")
+        hits = identify(lines[0]).hits
+        m = mode_of(hits[0]) if hits else None
+        if m is None:
+            die("no hashcat mode for that input", 1)
+        print(m)
+        return
+
+    found = False
+    for label, lines in inputs:
+        for _, l in lines:
+            found |= bool(identify(l).hits)
+        if not TTY:
+            for _, l in lines:
+                show_tsv(l)
+        elif label is None or len(lines) == 1:
+            for _, l in lines:
+                show_one(l)
+        else:
+            show_file(label, lines)
+    if TTY and SHOWED_BOTH:
+        print(col("hashcat not found, so modes are hashcat 7 numbering; hashcat 8 renumbered some "
+                  "(shown as 8+). --hc 7|8 to pick.", "2"))
+    sys.exit(0 if found else 1)
+
+
+if __name__ == "__main__":
+    main()
