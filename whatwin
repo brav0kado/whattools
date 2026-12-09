@@ -1,0 +1,1079 @@
+#!/usr/bin/env python3
+"""
+whatwin - Windows event IDs, NTSTATUS and Kerberos codes, SIDs and RIDs, with attack and detection notes.
+
+  whatwin 4625                  event ID, in every log that uses it
+  whatwin 0xC000006A            NTSTATUS (also C000006A, -1073741718, STATUS_WRONG_PASSWORD, NT_STATUS_...)
+  whatwin 0x18                  Kerberos result code and encryption type (also KDC_ERR_PREAUTH_FAILED)
+  whatwin S-1-5-32-544          SID; a domain SID like S-1-5-21-...-512 resolves its RID
+  whatwin 512                   bare numbers also match domain RIDs; 0x3e7 matches logon IDs
+  whatwin 4624 4672 0x3e7       several at once
+  whatwin golden ticket         search every name and note (all words must appear)
+  whatwin <table> [value...]    one table, or the whole table without a value
+  whatwin uac 0x410200          decode a userAccountControl value (decimal or hex)
+  whatwin --selftest            run the built-in checks
+
+Tables: event, logon (logon types), status (NTSTATUS), kerberos (result codes),
+etype (ticket encryption), preauth (4768 pre-auth types), sid, rid, group (privileged
+groups without a fixed RID), logonid, uac.
+
+On a terminal a direct event lookup also expands the codes that event carries
+(4624 shows logon types, 4625 the failure Sub Status codes, 4768 Kerberos codes).
+Piped output is TSV: kind, id, scope, name, note. NO_COLOR is honoured.
+Exit status: 0 found, 1 no match, 2 bad input.
+
+Notes are written for both sides: what an attacker gets from it, and what a defender
+sees. Most Security events only appear if the matching audit policy (and, for object
+access and directory changes, a SACL) is enabled.
+"""
+import os
+import re
+import shutil
+import sys
+import textwrap
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+
+LOGS = {
+    "Security": "Security",
+    "System": "System",
+    "Sysmon": "Microsoft-Windows-Sysmon/Operational",
+    "PowerShell": "Microsoft-Windows-PowerShell/Operational",
+    "PS classic": "Windows PowerShell",
+    "TaskSched": "Microsoft-Windows-TaskScheduler/Operational",
+    "TS-RCM": "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational",
+    "TS-LSM": "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
+    "WinRM": "Microsoft-Windows-WinRM/Operational",
+    "Defender": "Microsoft-Windows-Windows Defender/Operational",
+}
+
+# Sub Status / Error Code values worth expanding under 4625 and 4776.
+LOGON_FAIL_CODES = (0xC0000064, 0xC000006A, 0xC000006D, 0xC000006E, 0xC000006F, 0xC0000070,
+                    0xC0000071, 0xC0000072, 0xC0000133, 0xC000015B, 0xC0000193, 0xC0000224,
+                    0xC0000234, 0xC00002EE, 0xC0000413)
+KERB_EVENT_CODES = (0x6, 0x7, 0xC, 0xD, 0xE, 0x12, 0x17, 0x18, 0x1F, 0x20, 0x25)
+
+# (id, log, title, note, related) ; related: ((table, keys or None for all), ...)
+EVENTS = [
+    (1100, "Security", "The event logging service has shut down",
+     "Logging stopped. Without a matching shutdown (6006) or boot (4608/6005) around it, the service "
+     "was stopped to blind the host. Tools that kill the service's threads log nothing at all, so a "
+     "silent gap in a busy log is the other tell.", ()),
+    (1102, "Security", "The audit log was cleared",
+     "Subject shows who. wevtutil cl Security / Clear-EventLog at the end of an intrusion. High "
+     "severity on any server; ship logs off-host so a clear doesn't erase the evidence. Other logs "
+     "log 104 in System instead.", ()),
+    (4608, "Security", "Windows is starting up", "Boot marker; anchors a timeline.", ()),
+    (4616, "Security", "The system time was changed",
+     "Normal from the time service. From a user process: timestomping, or skewing the clock to break "
+     "(or make room for) Kerberos, which tolerates 5 minutes.", ()),
+    (4624, "Security", "An account was successfully logged on",
+     "Key fields: Logon Type, account, Source Network Address, Logon Process and Authentication "
+     "Package (Kerberos or NTLM), Elevated Token, Logon ID (joins 4672, 4688, 4634). Pass-the-hash "
+     "shows as type 3 with NTLM where Kerberos is normal; overpass-the-hash and runas /netonly show "
+     "type 9 (seclogo) on the source. Type 3 or 10 between workstations is lateral movement worth a look.",
+     (("logon", None),)),
+    (4625, "Security", "An account failed to log on",
+     "Status / Sub Status give the reason. Spray: one source, many accounts, a few 0xC000006A or "
+     "0xC0000064 each. Brute force: one account, many failures, then 0xC0000234. Over Kerberos the "
+     "same attempts log 4771 on the DC instead.",
+     (("logon", None), ("status", LOGON_FAIL_CODES))),
+    (4627, "Security", "Group membership information",
+     "Logged with 4624: the groups in the new token. Shows admin membership at logon time without "
+     "querying AD.", ()),
+    (4634, "Security", "An account was logged off",
+     "Join to 4624 on Logon ID for session length. Type 3 sessions end within seconds; that is normal.",
+     (("logon", None),)),
+    (4647, "Security", "User initiated logoff",
+     "Interactive and RDP sessions the user logged off from; 4634 may follow later or not at all.", ()),
+    (4648, "Security", "A logon was attempted using explicit credentials",
+     "Logged on the source machine: runas, net use /user, PsExec -u, Enter-PSSession -Credential, "
+     "tasks with stored creds. Target Server Name shows where the creds went: a map of lateral "
+     "movement from one host.", ()),
+    (4656, "Security", "A handle to an object was requested",
+     "Needs a SACL on the object. With a SACL on lsass.exe, read-access handles from unexpected "
+     "processes point at credential dumping (Sysmon 10 is the easier source).", ()),
+    (4657, "Security", "A registry value was modified",
+     "Needs a SACL on the key. Put one on Run/RunOnce, services, IFEO and Winlogon to catch persistence.",
+     ()),
+    (4661, "Security", "A handle to an object was requested (SAM / directory)",
+     "On DCs: handles to SAM and AD objects. Bursts against users and groups from one account are "
+     "enumeration (net user /domain, BloodHound collection over SAMR).", ()),
+    (4662, "Security", "An operation was performed on an object",
+     "DCSync: Properties carry 1131f6aa-9c07-11d1-f79f-00c04fc2dcd2 (DS-Replication-Get-Changes) with "
+     "1131f6ad-9c07-11d1-f79f-00c04fc2dcd2 (Get-Changes-All) or 89e95b76-444d-4c62-991a-0facbeda640c "
+     "(Get-Changes-In-Filtered-Set), by an account that is not a DC. Needs Directory Service Access "
+     "auditing and a SACL on the domain object.", ()),
+    (4663, "Security", "An attempt was made to access an object",
+     "File and registry access through a SACL: canary files, copies of ntds.dit or the SAM/SYSTEM "
+     "hives, reads of scripts that hold passwords.", ()),
+    (4670, "Security", "Permissions on an object were changed",
+     "Old and new SDDL in the event. ACL changes on sensitive files, services or registry keys: "
+     "backdoors that survive a password reset.", ()),
+    (4672, "Security", "Special privileges assigned to new logon",
+     "Admin-equivalent logon (SeDebug, SeTcb, SeBackup, SeImpersonate and the like), joined to 4624 "
+     "by Logon ID. A domain admin logging on to a workstation shows here: those creds now sit in that "
+     "host's LSASS.", ()),
+    (4688, "Security", "A new process has been created",
+     "Needs Audit Process Creation; the command line needs the 'Include command line in process "
+     "creation events' policy. Token Elevation Type: %%1936 full token (UAC off or built-in "
+     "Administrator), %%1937 elevated, %%1938 limited. Look for cmd or powershell under w3wp, "
+     "sqlservr or Office, and odd children of services.exe or wmiprvse.exe (remote execution). "
+     "Command lines often hold passwords: Event Log Readers is worth targeting.", ()),
+    (4697, "Security", "A service was installed in the system",
+     "Security twin of System 7045 (needs Audit Security System Extension). Same tells: random names, "
+     "binaries in ADMIN$ or temp folders, cmd.exe /c or powershell in the image path.", ()),
+    (4698, "Security", "A scheduled task was created",
+     "The task XML is in the event. Persistence and remote execution (schtasks /s); impacket atexec "
+     "creates a task and deletes it seconds later, so 4698 then 4699 close together is its shape.", ()),
+    (4699, "Security", "A scheduled task was deleted",
+     "Right after a 4698 for the same task: run-once remote execution cleaning up.", ()),
+    (4702, "Security", "A scheduled task was updated",
+     "Changing an existing task's action is quieter persistence than creating a new one.", ()),
+    (4704, "Security", "A user right was assigned",
+     "SeDebug, SeBackup, SeImpersonate or logon rights granted through policy: escalation or "
+     "persistence set up via GPO.", ()),
+    (4706, "Security", "A new trust was created to a domain",
+     "Unplanned trusts are a forest-level backdoor; rare enough to alert on every one.", ()),
+    (4719, "Security", "System audit policy was changed",
+     "auditpol /clear or /set before acting: defense evasion. The subcategory says what went dark.", ()),
+    (4720, "Security", "A user account was created",
+     "On DCs outside the normal admin workflow; local accounts on servers (net user x /add) are "
+     "classic persistence.", ()),
+    (4722, "Security", "A user account was enabled",
+     "Waking a dormant or disabled account (Guest included) is quieter than creating one.", ()),
+    (4723, "Security", "An attempt was made to change an account's password",
+     "The user changed their own password (old one required).", ()),
+    (4724, "Security", "An attempt was made to reset an account's password",
+     "Someone else set it. From a non-helpdesk account this is ForceChangePassword or GenericAll "
+     "abuse (BloodHound edges): the attacker takes the account over.", ()),
+    (4725, "Security", "A user account was disabled", "", ()),
+    (4726, "Security", "A user account was deleted", "Covering tracks after using a temporary account.", ()),
+    (4728, "Security", "A member was added to a security-enabled global group",
+     "Domain Admins and Domain Users are global groups (Enterprise and Schema Admins are universal: "
+     "4756). An add followed by a remove minutes later is a smash-and-grab.", ()),
+    (4729, "Security", "A member was removed from a security-enabled global group", "", ()),
+    (4732, "Security", "A member was added to a security-enabled local group",
+     "BUILTIN groups (Administrators, Remote Desktop Users, Backup Operators) and domain local groups. "
+     "net localgroup administrators x /add on a host.", ()),
+    (4733, "Security", "A member was removed from a security-enabled local group", "", ()),
+    (4738, "Security", "A user account was changed",
+     "Lists changed attributes, with old and new UAC values (decode: whatwin uac <value>). 'Don't "
+     "Require Preauth' switched on is AS-REP roast setup; 'Trusted For Delegation' is unconstrained "
+     "delegation; 'Password Not Required' allows an empty password.", (("uac", None),)),
+    (4740, "Security", "A user account was locked out",
+     "Logged on the PDC emulator; Caller Computer Name is where the bad passwords came from. Many "
+     "accounts locking at once is a spray that misjudged the threshold.", ()),
+    (4741, "Security", "A computer account was created",
+     "Any domain user may create 10 by default (ms-DS-MachineAccountQuota). Computer accounts made "
+     "by ordinary users feed RBCD, noPac and relay attacks (addcomputer.py, Powermad).", ()),
+    (4742, "Security", "A computer account was changed",
+     "Delegation or SPN changes on computer objects (pair with 5136 for the attribute). Subject "
+     "ANONYMOUS LOGON changing a DC's account is the Zerologon (CVE-2020-1472) signature.", ()),
+    (4743, "Security", "A computer account was deleted", "", ()),
+    (4756, "Security", "A member was added to a security-enabled universal group",
+     "Enterprise Admins (RID 519) and Schema Admins (518) are universal, so additions to them log "
+     "here, not 4728.", ()),
+    (4765, "Security", "SID History was added to an account",
+     "Legitimate only in migrations. Otherwise persistence: an ordinary account carrying a "
+     "privileged SID (-512, -519) in sIDHistory.", ()),
+    (4766, "Security", "An attempt to add SID History to an account failed", "", ()),
+    (4767, "Security", "A user account was unlocked", "", ()),
+    (4768, "Security", "A Kerberos authentication ticket (TGT) was requested",
+     "AS-REQ on the DC. Result Code is a Kerberos code; bursts of 0x6 are username enumeration "
+     "(kerbrute userenum). Ticket Encryption Type 0x17 (RC4) where AES is normal suggests "
+     "overpass-the-hash. Pre-Authentication Type 0 means the account needs no pre-auth (AS-REP "
+     "roastable); 16 or 17 is certificate logon (PKINIT), the follow-up to AD CS abuse or shadow "
+     "credentials.", (("kerberos", KERB_EVENT_CODES), ("preauth", None), ("etype", None))),
+    (4769, "Security", "A Kerberos service ticket was requested",
+     "TGS-REQ. Kerberoasting: one account asking for many service tickets, encryption 0x17 (RC4) for "
+     "user accounts with SPNs. Drop service names ending in $ (machine accounts) to cut noise. "
+     "Service tickets for an account with no earlier 4768 on any DC can mean a forged TGT (golden ticket).",
+     (("kerberos", KERB_EVENT_CODES), ("etype", None))),
+    (4771, "Security", "Kerberos pre-authentication failed",
+     "Failure Code 0x18 is a wrong password: spraying over Kerberos (kerbrute, Rubeus) lands here "
+     "instead of 4625. Client Address is the source.", (("kerberos", KERB_EVENT_CODES),)),
+    (4776, "Security", "The computer attempted to validate the credentials for an account",
+     "NTLM validation: on the DC for domain accounts, on the host for local ones. Error Code "
+     "0xC000006A bad password, 0xC0000064 no such user. Source Workstation is client-supplied, so "
+     "trust it less than an IP.", (("status", LOGON_FAIL_CODES),)),
+    (4778, "Security", "A session was reconnected to a Window Station",
+     "RDP reconnect (and fast user switching), with Client Name and Client Address.", ()),
+    (4779, "Security", "A session was disconnected from a Window Station", "", ()),
+    (4798, "Security", "A user's local group membership was enumerated",
+     "Logged on the queried host. The same account hitting many hosts is local group recon "
+     "(net user, BloodHound local admin collection).", ()),
+    (4799, "Security", "A security-enabled local group membership was enumerated",
+     "Who is in Administrators, asked remotely across many hosts: local admin hunting.", ()),
+    (4825, "Security", "A user was denied the access to Remote Desktop",
+     "Right password, no RDP right (not in Remote Desktop Users). For an attacker that confirms the "
+     "credentials.", ()),
+    (4886, "Security", "Certificate Services received a certificate request",
+     "On the CA, with Certification Services auditing on. Compare requester with the subject or SAN "
+     "of what 4887 issued: a low-privileged requester getting an admin's UPN is ESC1-style template "
+     "abuse (certipy req -upn).", ()),
+    (4887, "Security", "Certificate Services approved a certificate request and issued a certificate",
+     "See 4886. Certificates outlive password resets, so an abused one is persistence until revoked.",
+     ()),
+    (4899, "Security", "A Certificate Services template was updated",
+     "Template edits that allow a requester-supplied subject or add client auth: ESC4 abuse.", ()),
+    (4900, "Security", "Certificate Services template security was updated",
+     "Enrollment or write rights added to a template.", ()),
+    (4946, "Security", "A change has been made to the Windows Firewall exception list: a rule was added",
+     "netsh advfirewall or New-NetFirewallRule opening RDP, WinRM or a C2 port.", ()),
+    (5136, "Security", "A directory service object was modified",
+     "Needs Directory Service Changes auditing and a SACL. Attribute tells: servicePrincipalName on a "
+     "user (targeted Kerberoasting), msDS-AllowedToActOnBehalfOfOtherIdentity (RBCD), "
+     "msDS-KeyCredentialLink (shadow credentials), nTSecurityDescriptor (ACL backdoors such as "
+     "granting DCSync rights), gPCFileSysPath and gPLink (GPO abuse), scriptPath.", ()),
+    (5137, "Security", "A directory service object was created", "", ()),
+    (5141, "Security", "A directory service object was deleted", "", ()),
+    (5140, "Security", "A network share object was accessed",
+     "First access to a share per session. ADMIN$ or C$ from a workstation is PsExec-style lateral "
+     "movement; IPC$ is normal but comes before remote service, task and SAMR calls.", ()),
+    (5145, "Security", "A network share object was checked to see whether client can be granted desired access",
+     "Detailed share auditing: noisy, and where lateral movement shows. IPC$ with Relative Target "
+     "Name svcctl (remote services: psexec, smbexec), atsvc (atexec), winreg (remote registry, "
+     "secretsdump), samr and lsarpc (enumeration), PSEXESVC.", ()),
+    (104, "System", "The log file was cleared",
+     "Any log other than Security (that is 1102). Clearing every log leaves one 104 per log.", ()),
+    (6005, "System", "The Event log service was started", "Boot time.", ()),
+    (6006, "System", "The Event log service was stopped", "Clean shutdown.", ()),
+    (6008, "System", "The previous system shutdown was unexpected",
+     "Crash or power loss; also what a failed kernel exploit leaves.", ()),
+    (7034, "System", "A service terminated unexpectedly",
+     "Crashes after exploitation attempts against a service.", ()),
+    (7036, "System", "A service entered the running or stopped state",
+     "Services that start and stop seconds apart are what psexec-style tools look like; also "
+     "security tools being stopped.", ()),
+    (7040, "System", "The start type of a service was changed",
+     "Disabling Defender or EDR services, or switching on RemoteRegistry or WinRM ahead of lateral "
+     "movement.", ()),
+    (7045, "System", "A new service was installed in the system",
+     "Remote execution through services: PsExec (PSEXESVC), impacket psexec (random name and .exe in "
+     "ADMIN$), smbexec (cmd.exe /Q /c in the image path, output to a file), and kernel drivers "
+     "(bring-your-own-vulnerable-driver). Bad image paths carry %COMSPEC%, powershell -enc or "
+     "\\\\127.0.0.1\\ADMIN$.", ()),
+    (1, "Sysmon", "Process creation",
+     "Command line, hashes and parent: the process tree. Better than 4688 when available.", ()),
+    (3, "Sysmon", "Network connection",
+     "Process to IP and port. Noisy; filter to rundll32, powershell or lsass talking out, and "
+     "workstations reaching 445, 5985 or 3389 on other workstations.", ()),
+    (7, "Sysmon", "Image loaded",
+     "DLL loads: unsigned DLLs from user-writable paths, dbghelp or dbgcore in non-debug processes "
+     "(dump tools), clr.dll in processes that never run .NET (execute-assembly).", ()),
+    (8, "Sysmon", "CreateRemoteThread", "Thread started in another process: classic injection.", ()),
+    (10, "Sysmon", "Process accessed",
+     "TargetImage lsass.exe with GrantedAccess 0x1010 or 0x1410 from a non-system tool is credential "
+     "dumping (mimikatz, procdump, comsvcs MiniDump). UNKNOWN in CallTrace means injected code.", ()),
+    (11, "Sysmon", "File created", "Dropped payloads, .kirbi or .ccache tickets, lsass .dmp files.", ()),
+    (12, "Sysmon", "Registry object added or deleted", "Run keys, services, COM hijacks.", ()),
+    (13, "Sysmon", "Registry value set", "Persistence values being written.", ()),
+    (17, "Sysmon", "Pipe created",
+     "Named pipes: PsExec (PSEXESVC), and the default pipe names of C2 frameworks.", ()),
+    (18, "Sysmon", "Pipe connected", "The other end of 17: which process connected to the pipe.", ()),
+    (22, "Sysmon", "DNS query",
+     "Queries per process: rare domains from powershell or rundll32; tunnelling by volume.", ()),
+    (23, "Sysmon", "File delete archived", "Deleted files kept for forensics (if configured).", ()),
+    (25, "Sysmon", "Process tampering", "Process image replaced in memory: hollowing, herpaderping.", ()),
+    (4103, "PowerShell", "Module logging (pipeline execution)",
+     "Cmdlets and parameters as they ran; complements 4104.", ()),
+    (4104, "PowerShell", "Script block logging",
+     "The script text after decoding, even from -EncodedCommand or IEX of a download. Blocks logged "
+     "at level Warning are ones PowerShell judged suspicious (logged even without script block "
+     "logging enabled). AMSI bypasses and Invoke-Mimikatz land here.", ()),
+    (400, "PS classic", "Engine state changed to Available",
+     "Every PowerShell start; HostApplication has the command line. EngineVersion 2.0 is a downgrade "
+     "(powershell -version 2) to dodge AMSI and script block logging.", ()),
+    (106, "TaskSched", "Task registered", "New scheduled task, with the user who registered it.", ()),
+    (141, "TaskSched", "Task deleted", "", ()),
+    (200, "TaskSched", "Action started", "What a task actually ran.", ()),
+    (1149, "TS-RCM", "Remote Desktop Services: User authentication succeeded",
+     "An RDP client connected and sent a username (despite the title, not proof of the right "
+     "password). Keeps RDP source IPs after the Security log has rolled over.", ()),
+    (21, "TS-LSM", "Remote Desktop Services: Session logon succeeded", "Includes the source address.", ()),
+    (22, "TS-LSM", "Remote Desktop Services: Shell start notification received", "", ()),
+    (24, "TS-LSM", "Remote Desktop Services: Session has been disconnected", "", ()),
+    (25, "TS-LSM", "Remote Desktop Services: Session reconnection succeeded", "", ()),
+    (91, "WinRM", "Creating WSMan shell on server",
+     "Inbound PowerShell remoting or evil-winrm on the target (wsmprovhost.exe runs the session); "
+     "pair with 4624 type 3 from the same source.", ()),
+    (1116, "Defender", "Malware detected", "", ()),
+    (1117, "Defender", "Action taken against malware", "", ()),
+    (5001, "Defender", "Real-time protection disabled", "Defense evasion; alert on it.", ()),
+    (5007, "Defender", "Configuration changed",
+     "Watch for new Exclusions (paths, processes, extensions): attackers exclude their tool folder.", ()),
+]
+
+# (type, name, creds left in LSASS on the target, note)
+LOGON = [
+    (0, "System", "", "Only the SYSTEM account at boot."),
+    (2, "Interactive", "yes", "Console logon, runas, local KVM."),
+    (3, "Network", "no",
+     "SMB, net use, WinRM, PsExec's auth, WMI. No reusable creds on the target (unless it has "
+     "unconstrained delegation and gets a TGT). Pass-the-hash and relays show as type 3."),
+    (4, "Batch", "yes", "Scheduled tasks with a stored password."),
+    (5, "Service", "yes", "Services running as an account; the password is also an LSA secret."),
+    (7, "Unlock", "yes", "Workstation unlock."),
+    (8, "NetworkCleartext", "yes",
+     "Password sent in cleartext to the server: IIS basic auth, PowerShell with CredSSP."),
+    (9, "NewCredentials", "yes",
+     "runas /netonly and pass-the-hash tools (mimikatz sekurlsa::pth): same local identity, new "
+     "creds for outbound connections. Logon Process seclogo."),
+    (10, "RemoteInteractive", "yes",
+     "RDP. Restricted Admin mode or Remote Credential Guard keeps the creds off the target."),
+    (11, "CachedInteractive", "yes",
+     "Logon with cached domain creds (DC unreachable). Cached hashes are DCC2 (whathash it)."),
+    (12, "CachedRemoteInteractive", "yes", "RDP logon validated with cached creds."),
+    (13, "CachedUnlock", "yes", "Unlock validated with cached creds."),
+]
+
+# (code, name, note)
+STATUS = [
+    (0x00000000, "STATUS_SUCCESS", "Success."),
+    (0xC000000D, "STATUS_INVALID_PARAMETER", "Malformed request: usually a tool or protocol mismatch."),
+    (0xC0000016, "STATUS_MORE_PROCESSING_REQUIRED",
+     "Not an error: the NTLM / SPNEGO handshake continues. Every SMB login has one."),
+    (0xC0000022, "STATUS_ACCESS_DENIED",
+     "Authenticated but not allowed (share, file, pipe or missing right). After a good login in "
+     "nxc or smbclient it means the creds work, the access doesn't."),
+    (0xC0000034, "STATUS_OBJECT_NAME_NOT_FOUND", "File or named pipe doesn't exist (service not running?)."),
+    (0xC0000043, "STATUS_SHARING_VIOLATION",
+     "File locked by another process: ntds.dit and live registry hives. Copy via a shadow copy or reg save."),
+    (0xC000005E, "STATUS_NO_LOGON_SERVERS",
+     "No DC reachable to validate the logon (DNS or network). Cached creds may still work locally."),
+    (0xC0000064, "STATUS_NO_SUCH_USER",
+     "The account doesn't exist. Many from one source is username guessing. Over SMB tools often "
+     "see only STATUS_LOGON_FAILURE; Kerberos gives it away (KDC_ERR_C_PRINCIPAL_UNKNOWN)."),
+    (0xC000006A, "STATUS_WRONG_PASSWORD", "Account exists, password wrong. Counts toward lockout."),
+    (0xC000006C, "STATUS_PASSWORD_RESTRICTION",
+     "New password rejected by policy: length, complexity, history or minimum age."),
+    (0xC000006D, "STATUS_LOGON_FAILURE",
+     "Generic 'unknown user name or bad password' (4625 Status; Sub Status has the real reason). "
+     "Over SMB a tool sees this for both a bad user and a bad password."),
+    (0xC000006E, "STATUS_ACCOUNT_RESTRICTION",
+     "A restriction blocked the logon: a blank password over the network, or a Protected Users member "
+     "trying NTLM. In nxc the password may still be right: try Kerberos (-k)."),
+    (0xC000006F, "STATUS_INVALID_LOGON_HOURS", "Outside the account's allowed logon hours."),
+    (0xC0000070, "STATUS_INVALID_WORKSTATION",
+     "Not allowed from this workstation (userWorkstations attribute)."),
+    (0xC0000071, "STATUS_PASSWORD_EXPIRED",
+     "The password was right but has expired. It can be changed remotely (impacket changepasswd.py, "
+     "smbpasswd -r); that is visible and disruptive, so get approval first."),
+    (0xC0000072, "STATUS_ACCOUNT_DISABLED", "Disabled account."),
+    (0xC00000BB, "STATUS_NOT_SUPPORTED",
+     "Request type refused. Against SMB with nxc or impacket it often means NTLM is disabled: retry "
+     "with Kerberos (-k)."),
+    (0xC00000CC, "STATUS_BAD_NETWORK_NAME", "Share doesn't exist (typo, or admin shares turned off)."),
+    (0xC00000DC, "STATUS_INVALID_SERVER_STATE", "SAM or AD server can't process the logon right now. Rare."),
+    (0xC00000DF, "STATUS_NO_SUCH_DOMAIN", "Domain name doesn't exist or can't be found (wrong -d, DNS)."),
+    (0xC0000133, "STATUS_TIME_DIFFERENCE_AT_DC",
+     "Clock skew with the DC; Kerberos fails past 5 minutes. Sync to the DC (ntpdate, rdate) or use faketime."),
+    (0xC000015B, "STATUS_LOGON_TYPE_NOT_GRANTED",
+     "The account lacks the logon right for this type (no RDP right, 'deny network logon'). The "
+     "password was checked first, so the creds are valid: try another protocol."),
+    (0xC000018C, "STATUS_TRUSTED_DOMAIN_FAILURE", "The trust between domains failed."),
+    (0xC000018D, "STATUS_TRUSTED_RELATIONSHIP_FAILURE",
+     "This machine's secure channel to the domain is broken (machine password out of sync)."),
+    (0xC0000192, "STATUS_NETLOGON_NOT_STARTED", "Netlogon service isn't running."),
+    (0xC0000193, "STATUS_ACCOUNT_EXPIRED", "accountExpires has passed."),
+    (0xC0000198, "STATUS_NOLOGON_INTERDOMAIN_TRUST_ACCOUNT",
+     "Creds belong to a trust account (DOMAIN$): valid, just not usable for this logon."),
+    (0xC0000199, "STATUS_NOLOGON_WORKSTATION_TRUST_ACCOUNT",
+     "Creds belong to a computer account and are valid; NTLM network logon refuses machine accounts. "
+     "Typical when testing pre-created (pre-Windows 2000) computer accounts whose password is their "
+     "lowercase name: use Kerberos instead."),
+    (0xC000019A, "STATUS_NOLOGON_SERVER_TRUST_ACCOUNT", "Same for a DC's machine account: the creds are valid."),
+    (0xC0000203, "STATUS_USER_SESSION_DELETED",
+     "Server dropped the SMB session (signing or dialect trouble, timeout, session killed)."),
+    (0xC0000224, "STATUS_PASSWORD_MUST_CHANGE",
+     "The password was right but must be changed at next logon. Changing it remotely works "
+     "(changepasswd.py, smbpasswd -r); visible and disruptive, so get approval first."),
+    (0xC0000234, "STATUS_ACCOUNT_LOCKED_OUT",
+     "Lockout threshold hit: stop the spray. 4740 on the PDC emulator names the source."),
+    (0xC00002EE, "STATUS_UNFINISHED_CONTEXT_DELETED",
+     "Logon aborted mid-handshake (4625 'an error occurred during logon'): NTLM negotiation "
+     "failures, scanners."),
+    (0xC000035C, "STATUS_NETWORK_SESSION_EXPIRED", "SMB session expired (ticket lifetime); reconnect."),
+    (0xC0000413, "STATUS_AUTHENTICATION_FIREWALL_FAILED",
+     "Selective authentication on a trust: this account may not authenticate to that machine."),
+]
+
+# (code, name, note): RFC 4120 / 4556 numbers as they appear in 4768/4769/4771 and tool output.
+KERBEROS = [
+    (0x0, "KDC_ERR_NONE", "Success."),
+    (0x6, "KDC_ERR_C_PRINCIPAL_UNKNOWN",
+     "Client name not found: the user doesn't exist. The difference from 0x19 / 0x18 is how "
+     "kerbrute userenum finds valid users without a password; on the DC, 4768 failures with 0x6."),
+    (0x7, "KDC_ERR_S_PRINCIPAL_UNKNOWN",
+     "SPN not found: wrong service or host name (use the FQDN, not the IP), or the SPN isn't registered."),
+    (0xC, "KDC_ERR_POLICY", "Policy refused it: logon hours or workstation restrictions, smart card required."),
+    (0xD, "KDC_ERR_BADOPTION",
+     "Requested option refused: delegation not allowed (sensitive account or Protected Users, or the "
+     "S4U target isn't in msDS-AllowedToDelegateTo)."),
+    (0xE, "KDC_ERR_ETYPE_NOSUPP",
+     "No common encryption type: RC4 asked of an AES-only account or DC, or DES. Use the AES key."),
+    (0x10, "KDC_ERR_PADATA_TYPE_NOSUPP",
+     "KDC can't do that pre-auth type. For certificate auth (PKINIT) the DC has no suitable "
+     "certificate: use the cert over LDAPS / Schannel instead (PassTheCert, certipy auth -ldap-shell)."),
+    (0x12, "KDC_ERR_CLIENT_REVOKED",
+     "Account disabled, expired or locked out. Mid-spray: stop and check the lockout policy."),
+    (0x17, "KDC_ERR_KEY_EXPIRED", "Password expired (it was correct). kpasswd or changepasswd.py can reset it."),
+    (0x18, "KDC_ERR_PREAUTH_FAILED", "Wrong password (4771 Failure Code 0x18). Counts toward lockout."),
+    (0x19, "KDC_ERR_PREAUTH_REQUIRED",
+     "Normal first reply: the user exists and needs pre-auth, so it is not AS-REP roastable."),
+    (0x1F, "KRB_AP_ERR_BAD_INTEGRITY", "Integrity check failed decrypting: wrong key (e.g. a forged ticket)."),
+    (0x20, "KRB_AP_ERR_TKT_EXPIRED", "Ticket expired: get a new one (TGTs last 10 hours by default, 4 for Protected Users)."),
+    (0x22, "KRB_AP_ERR_REPEAT", "Replay detected: the same authenticator was sent twice."),
+    (0x25, "KRB_AP_ERR_SKEW", "Clock skew too great (5 minutes by default): sync to the DC (ntpdate, rdate) or use faketime."),
+    (0x29, "KRB_AP_ERR_MODIFIED",
+     "The service couldn't decrypt the ticket: it was encrypted with a different key (wrong SPN or "
+     "host, stale machine password, silver ticket with the wrong hash, DNS pointing elsewhere)."),
+    (0x3C, "KRB_ERR_GENERIC", "Generic error; the e-data usually carries an NTSTATUS with the real reason."),
+    (0x3E, "KDC_ERR_CLIENT_NOT_TRUSTED",
+     "PKINIT: the DC doesn't trust the certificate (CA not in NTAuth, or the cert is revoked)."),
+    (0x44, "KDC_ERR_WRONG_REALM", "Wrong realm: use the domain's DNS name (upper case) and one of its DCs."),
+    (0x4B, "KDC_ERR_CLIENT_NAME_MISMATCH",
+     "PKINIT: the certificate doesn't map to the requested account (check its UPN and SID extension)."),
+    (0x4D, "KDC_ERR_INCONSISTENT_KEY_PURPOSE",
+     "PKINIT: the certificate lacks a client authentication EKU. It may still work over Schannel / LDAPS."),
+]
+
+# (code, name, note): Ticket Encryption Type in 4768/4769, and the etype in roast hashes.
+ETYPES = [
+    (0x1, "DES-CBC-CRC", "DES: off by default since Windows 7 / 2008 R2. Seeing it means someone turned it back on."),
+    (0x3, "DES-CBC-MD5", "DES, as above."),
+    (0x11, "AES128-CTS-HMAC-SHA1-96", "AES128."),
+    (0x12, "AES256-CTS-HMAC-SHA1-96", "Modern default."),
+    (0x17, "RC4-HMAC",
+     "The key is the NT hash. In 4769 for a user's SPN it is a Kerberoast ticket (far faster to crack "
+     "than AES); in 4768 where AES is normal it suggests overpass-the-hash. Crack hashes: whathash <hash>."),
+    (0x18, "RC4-HMAC-EXP", "Export-grade RC4. Shouldn't appear."),
+    (0xFFFFFFFF, "(failure)", "No ticket was issued: read the Result Code."),
+]
+
+# (type, name, note): Pre-Authentication Type in 4768.
+PREAUTH = [
+    (0, "none", "The account has DONT_REQ_PREAUTH: AS-REP roastable (GetNPUsers, Rubeus asreproast)."),
+    (2, "PA-ENC-TIMESTAMP", "Normal password logon."),
+    (15, "PA-PK-AS-REP_OLD", "Smart card / certificate logon (older clients)."),
+    (16, "PA-PK-AS-REQ",
+     "Certificate logon (PKINIT). Unexpected for an admin account: AD CS abuse or shadow credentials."),
+    (17, "PA-PK-AS-REP", "Certificate logon (PKINIT), as 16."),
+    (138, "PA-ENCRYPTED-CHALLENGE", "Kerberos armoring (FAST) is in use."),
+]
+
+# (sid, account, note)
+SIDS = [
+    ("S-1-0-0", "Nobody", "Null SID: no security principal."),
+    ("S-1-1-0", "Everyone",
+     "Everyone, anonymous included where 'Everyone includes anonymous' is set. ACEs granting it "
+     "write or control rights are easy wins."),
+    ("S-1-2-0", "LOCAL", "Users logged on locally (physically)."),
+    ("S-1-2-1", "CONSOLE LOGON", "Users logged on at the physical console."),
+    ("S-1-3-0", "CREATOR OWNER", "Placeholder in inheritable ACEs, replaced by the object's creator."),
+    ("S-1-3-1", "CREATOR GROUP", "Placeholder for the creator's primary group."),
+    ("S-1-3-2", "CREATOR OWNER SERVER", "Legacy placeholder; not used on modern Windows."),
+    ("S-1-3-3", "CREATOR GROUP SERVER", "Legacy placeholder; not used on modern Windows."),
+    ("S-1-3-4", "OWNER RIGHTS", "Limits what an object's owner can do implicitly (owners can always rewrite the DACL otherwise)."),
+    ("S-1-5-1", "NT AUTHORITY\\DIALUP", "Logged on through a dial-up connection."),
+    ("S-1-5-2", "NT AUTHORITY\\NETWORK", "In the token of network logons (type 3)."),
+    ("S-1-5-3", "NT AUTHORITY\\BATCH", "In the token of batch logons (scheduled tasks)."),
+    ("S-1-5-4", "NT AUTHORITY\\INTERACTIVE", "In the token of interactive logons, RDP included."),
+    ("S-1-5-6", "NT AUTHORITY\\SERVICE", "In the token of service logons."),
+    ("S-1-5-7", "NT AUTHORITY\\ANONYMOUS LOGON",
+     "Null sessions. ANONYMOUS LOGON changing a DC's computer account is the Zerologon signature (4742)."),
+    ("S-1-5-8", "NT AUTHORITY\\PROXY", "Legacy; not used on modern Windows."),
+    ("S-1-5-9", "NT AUTHORITY\\ENTERPRISE DOMAIN CONTROLLERS", "Every DC in the forest."),
+    ("S-1-5-10", "NT AUTHORITY\\SELF", "Principal Self: an ACE that applies to the object itself."),
+    ("S-1-5-11", "NT AUTHORITY\\Authenticated Users",
+     "Every authenticated account, computers included. ACEs for it (enrollment rights, GPO edit, "
+     "write to an object) are open to any foothold."),
+    ("S-1-5-12", "NT AUTHORITY\\RESTRICTED", "Restricted code."),
+    ("S-1-5-13", "NT AUTHORITY\\TERMINAL SERVER USER", "Users logged on to a terminal server."),
+    ("S-1-5-14", "NT AUTHORITY\\REMOTE INTERACTIVE LOGON", "RDP logons."),
+    ("S-1-5-15", "NT AUTHORITY\\This Organization", "Accounts from this organization (vs Other Organization on selective-auth trusts)."),
+    ("S-1-5-17", "NT AUTHORITY\\IUSR", "IIS anonymous user."),
+    ("S-1-5-18", "NT AUTHORITY\\SYSTEM",
+     "LocalSystem: full control of the host. On the network it acts as the computer account (HOST$)."),
+    ("S-1-5-19", "NT AUTHORITY\\LOCAL SERVICE",
+     "Low-privilege service account; services under it usually hold SeImpersonatePrivilege, so a "
+     "potato attack gets SYSTEM."),
+    ("S-1-5-20", "NT AUTHORITY\\NETWORK SERVICE",
+     "Service account that authenticates as the computer account on the network; SeImpersonate "
+     "usually present (potato to SYSTEM)."),
+    ("S-1-5-32", "BUILTIN", "The BUILTIN domain; its groups are S-1-5-32-<RID>."),
+    ("S-1-5-32-544", "BUILTIN\\Administrators", "Local admins; on a DC, admins of every DC (domain admin equivalent)."),
+    ("S-1-5-32-545", "BUILTIN\\Users", "Local users; Domain Users is a member."),
+    ("S-1-5-32-546", "BUILTIN\\Guests", "Guests."),
+    ("S-1-5-32-547", "BUILTIN\\Power Users", "Legacy; no special rights on modern Windows."),
+    ("S-1-5-32-548", "BUILTIN\\Account Operators",
+     "On DCs: create and modify most users and groups (not protected ones), log on to DCs. Can add "
+     "members to groups that lead to domain admin (e.g. Exchange groups)."),
+    ("S-1-5-32-549", "BUILTIN\\Server Operators",
+     "On DCs: log on, manage services and shares. Reconfiguring a service binary path gives SYSTEM on a DC."),
+    ("S-1-5-32-550", "BUILTIN\\Print Operators",
+     "On DCs: log on and load drivers (SeLoadDriverPrivilege): a vulnerable driver gives kernel code execution."),
+    ("S-1-5-32-551", "BUILTIN\\Backup Operators",
+     "SeBackup and SeRestore: read any file regardless of ACL. Copy ntds.dit (diskshadow / robocopy /b) "
+     "or reg save SAM, SYSTEM and SECURITY, then secretsdump offline."),
+    ("S-1-5-32-552", "BUILTIN\\Replicator", "File replication (legacy)."),
+    ("S-1-5-32-554", "BUILTIN\\Pre-Windows 2000 Compatible Access",
+     "Broad read access to users and groups; old domains have Everyone or Anonymous in it."),
+    ("S-1-5-32-555", "BUILTIN\\Remote Desktop Users", "May log on over RDP."),
+    ("S-1-5-32-556", "BUILTIN\\Network Configuration Operators", "Change network settings."),
+    ("S-1-5-32-557", "BUILTIN\\Incoming Forest Trust Builders", "Create incoming one-way trusts to the forest root."),
+    ("S-1-5-32-558", "BUILTIN\\Performance Monitor Users", "Read performance counters remotely."),
+    ("S-1-5-32-559", "BUILTIN\\Performance Log Users", "Schedule performance logging."),
+    ("S-1-5-32-560", "BUILTIN\\Windows Authorization Access Group", "Read tokenGroupsGlobalAndUniversal on users."),
+    ("S-1-5-32-561", "BUILTIN\\Terminal Server License Servers", "RDS licensing."),
+    ("S-1-5-32-562", "BUILTIN\\Distributed COM Users", "Launch and activate DCOM objects remotely: DCOM lateral movement."),
+    ("S-1-5-32-568", "BUILTIN\\IIS_IUSRS", "IIS application pool identities."),
+    ("S-1-5-32-569", "BUILTIN\\Cryptographic Operators", "Cryptographic operations."),
+    ("S-1-5-32-573", "BUILTIN\\Event Log Readers",
+     "Read event logs, Security included: 4688 command lines often contain passwords."),
+    ("S-1-5-32-574", "BUILTIN\\Certificate Service DCOM Access", "Connect to the CA over DCOM."),
+    ("S-1-5-32-575", "BUILTIN\\RDS Remote Access Servers", "RDS gateway servers."),
+    ("S-1-5-32-576", "BUILTIN\\RDS Endpoint Servers", "RDS session hosts."),
+    ("S-1-5-32-577", "BUILTIN\\RDS Management Servers", "RDS management."),
+    ("S-1-5-32-578", "BUILTIN\\Hyper-V Administrators",
+     "Full control of Hyper-V: a virtualized DC's disk can be copied and read offline."),
+    ("S-1-5-32-579", "BUILTIN\\Access Control Assistance Operators", "Query authorization attributes remotely."),
+    ("S-1-5-32-580", "BUILTIN\\Remote Management Users", "WinRM access: evil-winrm, Enter-PSSession."),
+    ("S-1-5-64-10", "NT AUTHORITY\\NTLM Authentication", "In the token when the logon used NTLM."),
+    ("S-1-5-64-14", "NT AUTHORITY\\SChannel Authentication", "In the token when the logon used TLS client certs."),
+    ("S-1-5-64-21", "NT AUTHORITY\\Digest Authentication", "In the token when the logon used Digest."),
+    ("S-1-5-80", "NT SERVICE", "Service SIDs: S-1-5-80-<hash of the service name>."),
+    ("S-1-5-80-0", "NT SERVICE\\ALL SERVICES", "Every service process."),
+    ("S-1-5-83-0", "NT VIRTUAL MACHINE\\Virtual Machines", "Hyper-V worker processes."),
+    ("S-1-5-113", "NT AUTHORITY\\Local account",
+     "Any local account. Used in 'Deny access from the network' to stop local-admin pass-the-hash."),
+    ("S-1-5-114", "NT AUTHORITY\\Local account and member of Administrators group", "As above, local admins only."),
+    ("S-1-5-1000", "NT AUTHORITY\\Other Organization", "Accounts from another forest over a selective-auth trust."),
+    ("S-1-15-2-1", "APPLICATION PACKAGE AUTHORITY\\ALL APPLICATION PACKAGES", "Every AppContainer (sandboxed app)."),
+    ("S-1-15-2-2", "APPLICATION PACKAGE AUTHORITY\\ALL RESTRICTED APPLICATION PACKAGES", "Less-privileged AppContainers."),
+    ("S-1-16-0", "Mandatory Label\\Untrusted Mandatory Level", "Integrity level: untrusted."),
+    ("S-1-16-4096", "Mandatory Label\\Low Mandatory Level", "Integrity level: low (sandboxed browsers)."),
+    ("S-1-16-8192", "Mandatory Label\\Medium Mandatory Level", "Integrity level: medium, a normal user or a UAC-filtered admin."),
+    ("S-1-16-8448", "Mandatory Label\\Medium Plus Mandatory Level", "Integrity level: medium plus."),
+    ("S-1-16-12288", "Mandatory Label\\High Mandatory Level", "Integrity level: high, an elevated admin."),
+    ("S-1-16-16384", "Mandatory Label\\System Mandatory Level", "Integrity level: SYSTEM."),
+    ("S-1-16-20480", "Mandatory Label\\Protected Process Mandatory Level", "Integrity level: protected process."),
+    ("S-1-16-28672", "Mandatory Label\\Secure Process Mandatory Level", "Integrity level: secure process."),
+    ("S-1-18-1", "Authentication authority asserted identity", "Normal: the logon proved the credentials."),
+    ("S-1-18-2", "Service asserted identity",
+     "The identity was asserted by a service through S4U (protocol transition), not proven by the "
+     "user: constrained delegation abuse shows this."),
+]
+
+# Domain-relative RIDs: S-1-5-21-<domain>-<rid>. (rid, name, note)
+RIDS = [
+    (498, "Enterprise Read-only Domain Controllers", "RODCs in the forest."),
+    (500, "Administrator",
+     "The built-in admin. On a host's local SAM it is the one admin that UAC remote restrictions "
+     "don't filter by default, so local RID 500 pass-the-hash works where other local admins fail."),
+    (501, "Guest", "Disabled by default; enabled Guest is a finding."),
+    (502, "krbtgt",
+     "Its key signs every TGT: the krbtgt hash means golden tickets. Recovery is resetting it twice."),
+    (503, "DefaultAccount", "Local system-managed account, disabled."),
+    (504, "WDAGUtilityAccount", "Local account for Application Guard, disabled."),
+    (512, "Domain Admins", "Admin of every domain-joined machine. Membership changes: 4728."),
+    (513, "Domain Users", "Every user. Templates or ACEs open to Domain Users are open to any foothold."),
+    (514, "Domain Guests", "Guests."),
+    (515, "Domain Computers",
+     "Every computer account, including ones a user creates (MachineAccountQuota): certificate "
+     "templates enrollable by Domain Computers are reachable that way."),
+    (516, "Domain Controllers", "Writable DCs. Members' accounts can DCSync."),
+    (517, "Cert Publishers", "CAs that publish certificates to AD."),
+    (518, "Schema Admins", "Forest root only. Can change the schema; should be empty day to day (4756)."),
+    (519, "Enterprise Admins",
+     "Forest root only. Admin of every domain in the forest. SID history with -519 is a forest-wide backdoor."),
+    (520, "Group Policy Creator Owners", "Create GPOs; a GPO they own and someone links is code execution on its targets."),
+    (521, "Read-only Domain Controllers", "RODCs in the domain."),
+    (522, "Cloneable Domain Controllers", "DCs that may be cloned."),
+    (525, "Protected Users",
+     "No NTLM, no DES or RC4, no delegation, 4-hour TGTs, no cached creds. Members fail NTLM with "
+     "STATUS_ACCOUNT_RESTRICTION."),
+    (526, "Key Admins", "Write msDS-KeyCredentialLink in the domain: shadow credentials on anyone."),
+    (527, "Enterprise Key Admins", "As Key Admins, forest-wide."),
+    (553, "RAS and IAS Servers", "Remote access servers; read some user attributes."),
+    (571, "Allowed RODC Password Replication Group",
+     "Members' password hashes get cached on RODCs: a compromised RODC yields them."),
+    (572, "Denied RODC Password Replication Group", "Never cached on RODCs (admins belong here)."),
+]
+
+# Privileged groups that have no fixed RID: (name, note)
+GROUPS = [
+    ("DnsAdmins",
+     "Can make the DNS service on a DC load a DLL (dnscmd /config /serverlevelplugindll): code "
+     "execution as SYSTEM on that DC."),
+    ("Exchange Windows Permissions",
+     "On older Exchange installs it has WriteDACL on the domain object: grant yourself DCSync rights."),
+    ("Exchange Trusted Subsystem", "Member of Exchange Windows Permissions, so it inherits the same path."),
+]
+
+# Well-known logon IDs (LUIDs) seen as Subject Logon ID. (luid, account, note)
+LOGONIDS = [
+    (0x3E3, "IUSR", "IIS anonymous user session."),
+    (0x3E4, "NETWORK SERVICE", "Network Service session."),
+    (0x3E5, "LOCAL SERVICE", "Local Service session."),
+    (0x3E6, "ANONYMOUS LOGON", "Anonymous session."),
+    (0x3E7, "SYSTEM",
+     "The machine itself: Subject Logon ID 0x3E7 means SYSTEM did it (services, the OS). In 4624 the "
+     "subject is often the machine, the new logon is the user."),
+]
+
+# userAccountControl bits: (bit, name, note)
+UAC = [
+    (0x1, "SCRIPT", "Logon script runs."),
+    (0x2, "ACCOUNTDISABLE", "Disabled."),
+    (0x8, "HOMEDIR_REQUIRED", ""),
+    (0x10, "LOCKOUT", "Locked out (set by the system)."),
+    (0x20, "PASSWD_NOTREQD", "The password may be empty: try a blank password."),
+    (0x40, "PASSWD_CANT_CHANGE", "Set in the ACL, not really here; mostly informational."),
+    (0x80, "ENCRYPTED_TEXT_PWD_ALLOWED",
+     "Reversible encryption: DCSync returns the cleartext password once it is next set."),
+    (0x100, "TEMP_DUPLICATE_ACCOUNT", ""),
+    (0x200, "NORMAL_ACCOUNT", "Ordinary user account."),
+    (0x800, "INTERDOMAIN_TRUST_ACCOUNT", "Trust account (DOMAIN$)."),
+    (0x1000, "WORKSTATION_TRUST_ACCOUNT", "Computer account (workstation or member server)."),
+    (0x2000, "SERVER_TRUST_ACCOUNT", "Domain controller."),
+    (0x10000, "DONT_EXPIRE_PASSWORD", "Password never expires: often old service accounts with old passwords."),
+    (0x20000, "MNS_LOGON_ACCOUNT", ""),
+    (0x40000, "SMARTCARD_REQUIRED", "Smart card required; the NT hash is random but still usable for pass-the-hash."),
+    (0x80000, "TRUSTED_FOR_DELEGATION",
+     "Unconstrained delegation: users' TGTs are cached on this host. Coerce a DC to it "
+     "(PrinterBug, PetitPotam) and take the DC's TGT."),
+    (0x100000, "NOT_DELEGATED", "'Sensitive and cannot be delegated': protected from delegation abuse."),
+    (0x200000, "USE_DES_KEY_ONLY", "DES only: weak keys."),
+    (0x400000, "DONT_REQ_PREAUTH", "No Kerberos pre-auth: AS-REP roastable (GetNPUsers, Rubeus asreproast)."),
+    (0x800000, "PASSWORD_EXPIRED", "Password expired."),
+    (0x1000000, "TRUSTED_TO_AUTH_FOR_DELEGATION",
+     "Constrained delegation with protocol transition: S4U2Self + S4U2Proxy to impersonate anyone "
+     "to the services in msDS-AllowedToDelegateTo."),
+    (0x4000000, "PARTIAL_SECRETS_ACCOUNT", "Read-only DC."),
+]
+
+TABLES = ("event", "logon", "status", "kerberos", "etype", "preauth", "sid", "rid", "group",
+          "logonid", "uac")
+ALIASES = {"events": "event", "logons": "logon", "logontype": "logon", "ntstatus": "status",
+           "krb": "kerberos", "kerb": "kerberos", "etypes": "etype", "sids": "sid", "rids": "rid",
+           "groups": "group", "luid": "logonid", "useraccountcontrol": "uac"}
+
+# Sub-tables shown one line per entry under an event; the full notes are one command away.
+COMPACT = ("logon", "uac", "etype", "preauth")
+
+SID_RE = re.compile(r"S-1(-\d{1,10})+", re.I)
+DOMAIN_SID_RE = re.compile(r"(S-1-5-21-\d+-\d+-\d+)(?:-(\d+))?", re.I)
+
+
+def die(msg):
+    print(f"whatwin: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def safe(s, n=60):
+    """Echoed input never puts control characters on the terminal."""
+    s = "".join(c if c.isprintable() else "?" for c in str(s))
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def col(s, c):
+    return f"\033[{c}m{s}\033[0m" if COLOR else s
+
+
+def hx(v, width=0):
+    return f"0x{v:0{width}X}"
+
+
+# ---------- rows: (kind, id, scope, name, note) ----------
+def ev_row(e):
+    return ("event", str(e[0]), e[1], e[2], e[3])
+
+
+def logon_row(t):
+    creds = f"creds in LSASS: {t[2]}. " if t[2] else ""
+    return ("logon", str(t[0]), "logon type", t[1], creds + t[3])
+
+
+def status_row(s):
+    return ("status", hx(s[0], 8), "NTSTATUS", s[1], s[2])
+
+
+def kerb_row(k):
+    return ("kerberos", hx(k[0]), "Kerberos", k[1], k[2])
+
+
+def etype_row(e):
+    return ("etype", hx(e[0]), "encryption", e[1], e[2])
+
+
+def preauth_row(p):
+    return ("preauth", str(p[0]), "pre-auth", p[1], p[2])
+
+
+def sid_row(s):
+    return ("sid", s[0], "", s[1], s[2])
+
+
+def rid_row(r, domain=None):
+    if domain:
+        return ("sid", f"{domain}-{r[0]}", f"RID {r[0]}", r[1], r[2])
+    return ("rid", str(r[0]), "S-1-5-21-<domain>-RID", r[1], r[2])
+
+
+def group_row(g):
+    return ("group", "-", "RID varies", g[0], g[1])
+
+
+def logonid_row(l):
+    return ("logonid", hx(l[0]), "logon ID", l[1], l[2])
+
+
+def uac_row(u):
+    return ("uac", hx(u[0]), "userAccountControl", u[1], u[2])
+
+
+ALL = {
+    "event": lambda: [ev_row(e) for e in EVENTS],
+    "logon": lambda: [logon_row(t) for t in LOGON],
+    "status": lambda: [status_row(s) for s in STATUS],
+    "kerberos": lambda: [kerb_row(k) for k in KERBEROS],
+    "etype": lambda: [etype_row(e) for e in ETYPES],
+    "preauth": lambda: [preauth_row(p) for p in PREAUTH],
+    "sid": lambda: [sid_row(s) for s in SIDS],
+    "rid": lambda: [rid_row(r) for r in RIDS],
+    "group": lambda: [group_row(g) for g in GROUPS],
+    "logonid": lambda: [logonid_row(l) for l in LOGONIDS],
+    "uac": lambda: [uac_row(u) for u in UAC],
+}
+
+
+def related_rows(event):
+    """The sub-tables an event carries, for the expanded terminal view."""
+    out = []
+    for table, keys in event[4]:
+        rows = ALL[table]()
+        if keys is not None:
+            want = {hx(k, 8) if table == "status" else hx(k) for k in keys}
+            rows = [r for r in rows if r[1] in want]
+        out.append((table, rows))
+    return out
+
+
+# ---------- parsing ----------
+def parse_int(s):
+    """Decimal, 0x hex, or bare 8-digit hex (as NTSTATUS is often written). None if neither."""
+    s = s.strip()
+    if re.fullmatch(r"-?\d{1,20}", s):
+        return int(s), "dec"
+    if re.fullmatch(r"0[xX][0-9a-fA-F]{1,16}", s):
+        return int(s, 16), "hex"
+    if re.fullmatch(r"[0-9a-fA-F]{8}", s) and re.search(r"[a-fA-F]", s):
+        return int(s, 16), "hex"
+    return None
+
+
+def norm_status(v):
+    """NTSTATUS can arrive signed (PowerShell prints -1073741715)."""
+    return v & 0xFFFFFFFF if v < 0 else v
+
+
+def by_name(word):
+    w = word.upper()
+    if w.startswith("NT_STATUS_"):
+        w = w[3:]
+    hits = [status_row(s) for s in STATUS if s[1] == w]
+    hits += [kerb_row(k) for k in KERBEROS if k[1] == w]
+    return hits
+
+
+def lookup_sid(s):
+    s = s.upper()
+    for e in SIDS:
+        if e[0] == s:
+            return [sid_row(e)]
+    m = DOMAIN_SID_RE.fullmatch(s)
+    if m:
+        domain, rid = m.group(1), m.group(2)
+        if rid is None:
+            return [("sid", s, "domain", "Domain or machine SID",
+                     "The prefix every account in that domain (or local SAM) shares; append a RID.")]
+        rid = int(rid)
+        for r in RIDS:
+            if r[0] == rid:
+                return [rid_row(r, domain)]
+        if rid >= 1000:
+            return [("sid", s, f"RID {rid}", "Created account or group",
+                     "RIDs from 1000 up are ordinary objects. Resolve it: lookupsid.py, "
+                     f"Get-ADObject -Filter \"objectSid -eq '{s}'\", or wmic useraccount where sid='{s}'.")]
+        return []
+    families = (
+        (r"S-1-5-80-\d+(-\d+){4}", "NT SERVICE\\<service>", "Per-service SID: a hash of the service name."),
+        (r"S-1-5-82-\d+(-\d+){4}", "IIS APPPOOL\\<pool>", "IIS application pool identity."),
+        (r"S-1-5-90-0-\d+", "Window Manager\\DWM-<n>", "Desktop Window Manager session account."),
+        (r"S-1-5-96-0-\d+", "Font Driver Host\\UMFD-<n>", "User-mode font driver session account."),
+        (r"S-1-5-5-\d+-\d+", "Logon session", "Logon session SID; unique per logon."),
+        (r"S-1-15-2(-\d+){7}", "AppContainer", "A specific sandboxed app package."),
+        (r"S-1-15-3(-\d+)+", "Capability", "An AppContainer capability."),
+    )
+    for pat, name, note in families:
+        if re.fullmatch(pat, s):
+            return [("sid", s, "", name, note)]
+    return []
+
+
+def lookup_value(word):
+    """Every table a bare identifier could belong to. None means 'not an identifier'."""
+    if word.upper().startswith("S-1-"):
+        if not SID_RE.fullmatch(word):
+            die(f"malformed SID: {safe(word)}")
+        return lookup_sid(word)
+    if re.fullmatch(r"(NT_)?STATUS_[A-Z0-9_]+|KDC_ERR_[A-Z0-9_]+|KRB_[A-Z0-9_]+", word, re.I):
+        return by_name(word)
+    p = parse_int(word)
+    if p is None:
+        return None
+    v, base = p
+    hits = []
+    if base == "dec":
+        hits += [ev_row(e) for e in EVENTS if e[0] == v]
+        hits += [rid_row(r) for r in RIDS if r[0] == v]
+        hits += [logonid_row(l) for l in LOGONIDS if l[0] == v]
+        if v < 0 or v >= 0x80000000:
+            hits += [status_row(s) for s in STATUS if s[0] == norm_status(v)]
+    else:
+        hits += [status_row(s) for s in STATUS if s[0] == v]
+        hits += [kerb_row(k) for k in KERBEROS if k[0] == v]
+        hits += [etype_row(e) for e in ETYPES if e[0] == v]
+        hits += [logonid_row(l) for l in LOGONIDS if l[0] == v]
+    return hits
+
+
+def table_lookup(table, word):
+    """One value in one table. Bad input for that table exits 2."""
+    if table == "sid":
+        if not SID_RE.fullmatch(word):
+            die(f"not a SID: {safe(word)}")
+        return lookup_sid(word)
+    if table in ("status", "kerberos") and not parse_int(word):
+        hits = [r for r in by_name(word) if r[0] == table]
+        if hits or re.fullmatch(r"[A-Za-z_]+", word):
+            return hits
+    if table == "group":
+        return [group_row(g) for g in GROUPS if word.lower() in g[0].lower()]
+    p = parse_int(word)
+    if p is None:
+        die(f"not a number: {safe(word)} (try: whatwin {table})")
+    v = p[0]
+    if table == "event":
+        return [ev_row(e) for e in EVENTS if e[0] == v]
+    if table == "logon":
+        return [logon_row(t) for t in LOGON if t[0] == v]
+    if table == "status":
+        return [status_row(s) for s in STATUS if s[0] == norm_status(v)]
+    if table == "kerberos":
+        return [kerb_row(k) for k in KERBEROS if k[0] == v]
+    if table == "etype":
+        return [etype_row(e) for e in ETYPES if e[0] == v]
+    if table == "preauth":
+        return [preauth_row(x) for x in PREAUTH if x[0] == v]
+    if table == "rid":
+        return [rid_row(r) for r in RIDS if r[0] == v]
+    if table == "logonid":
+        return [logonid_row(l) for l in LOGONIDS if l[0] == v]
+    if table == "uac":
+        return decode_uac(v)
+    return []
+
+
+def decode_uac(v):
+    if v < 0 or v > 0xFFFFFFFF:
+        die(f"userAccountControl out of range: {v}")
+    rows = [uac_row(u) for u in UAC if v & u[0]]
+    rest = v & ~sum(u[0] for u in UAC)
+    if rest:
+        rows.append(("uac", hx(rest), "userAccountControl", "(unknown bits)", "Not a documented flag."))
+    return rows
+
+
+def search(words):
+    words = [w.lower() for w in words]
+    hits = []
+    for table in TABLES:
+        for r in ALL[table]():
+            text = " ".join(r).lower()
+            if all(w in text for w in words):
+                hits.append(r)
+    return hits
+
+
+# ---------- output ----------
+def width():
+    return max(60, min(shutil.get_terminal_size((100, 24)).columns, 120))
+
+
+def wrap(text, indent):
+    return textwrap.fill(text, width=width(), initial_indent=" " * indent,
+                         subsequent_indent=" " * indent, break_on_hyphens=False)
+
+
+def show(rows):
+    """rows: list of (row, event-or-None). TTY: readable blocks; piped: TSV."""
+    if not TTY:
+        for r, _ in rows:
+            print("\t".join(safe(x, 400) for x in r))
+        return
+    for i, (r, ev) in enumerate(rows):
+        if i:
+            print()
+        kind, ident, scope, name, note = r
+        scope_txt = f"  {col(LOGS.get(scope, scope), '2')}" if scope else ""
+        print(f"{col(kind, '2')} {col(ident, '1;32')}{scope_txt}  {col(name, '1')}")
+        if note:
+            print(wrap(note, 2))
+        if ev is not None:
+            for table, sub in related_rows(ev):
+                if not sub:
+                    continue
+                compact = table in COMPACT
+                hint = f" (notes: whatwin {table})" if compact else ""
+                print(f"  {col(table, '36')}{col(hint, '2')}")
+                w = max(len(s[1]) for s in sub)
+                nw = max(len(s[3]) for s in sub)
+                for s in sub:
+                    name = s[3]
+                    if compact and table == "logon" and s[4].startswith("creds"):
+                        name = f"{name:<{nw}}  {s[4].split('. ')[0]}"
+                    print(f"    {col(s[1].ljust(w), '32')}  {name}")
+                    if s[4] and not compact:
+                        print(wrap(s[4], 6 + w))
+
+
+def emit(rows, expand=False):
+    if not rows:
+        return 1
+    pairs = []
+    for r in rows:
+        ev = None
+        if expand and r[0] == "event":
+            ev = next((e for e in EVENTS if str(e[0]) == r[1] and e[1] == r[2]), None)
+        pairs.append((r, ev))
+    show(pairs)
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if args == ["--selftest"]:
+        return selftest()
+    for a in args:
+        if a.startswith("-") and not re.fullmatch(r"-\d+", a):
+            die(f"unknown option {safe(a)} (try --help)")
+
+    table = ALIASES.get(args[0].lower(), args[0].lower())
+    if table in TABLES:
+        if len(args) == 1:
+            return emit(ALL[table]())
+        rows = []
+        for a in args[1:]:
+            rows += table_lookup(table, a)
+        if not rows:
+            print(f"whatwin: no {table} entry for {safe(' '.join(args[1:]))}", file=sys.stderr)
+            return 1
+        return emit(rows, expand=len(args) == 2)
+
+    results = [lookup_value(a) for a in args]
+    if all(r is not None for r in results):
+        rows = [row for r in results for row in r]
+        if rows:
+            return emit(rows, expand=len(rows) == 1)
+        # Numbers, SIDs and code names with no entry: a text search would only match noise.
+        print(f"whatwin: no match for {safe(' '.join(args))}", file=sys.stderr)
+        return 1
+    hits = search(args)
+    if not hits:
+        print(f"whatwin: no match for {safe(' '.join(args))}", file=sys.stderr)
+        return 1
+    return emit(hits)
+
+
+def selftest():
+    import subprocess
+    cases = [  # (args, exit, expected stdout: exact if it ends in \n, else substring)
+        (["4625"], 0, "event\t4625\tSecurity\tAn account failed to log on\t"),
+        (["4624", "4672"], 0, "\nevent\t4672\tSecurity\t"),
+        (["22"], 0, "event\t22\tSysmon\tDNS query"),                 # same ID, several logs
+        (["22"], 0, "event\t22\tTS-LSM\t"),
+        (["0xC000006A"], 0, "status\t0xC000006A\tNTSTATUS\tSTATUS_WRONG_PASSWORD\t"),
+        (["c000006a"], 0, "STATUS_WRONG_PASSWORD"),                  # bare 8-hex, lower case
+        (["-1073741715"], 0, "STATUS_LOGON_FAILURE"),                # signed, as PowerShell prints
+        (["3221225581"], 0, "STATUS_LOGON_FAILURE"),
+        (["NT_STATUS_ACCOUNT_LOCKED_OUT"], 0, "0xC0000234"),
+        (["0x18"], 0, "kerberos\t0x18\tKerberos\tKDC_ERR_PREAUTH_FAILED\t"),
+        (["0x18"], 0, "etype\t0x18\tencryption\tRC4-HMAC-EXP\t"),    # ambiguous: both shown
+        (["kdc_err_c_principal_unknown"], 0, "kerberos\t0x6\t"),
+        (["S-1-5-32-544"], 0, "sid\tS-1-5-32-544\t\tBUILTIN\\Administrators\t"),
+        (["s-1-5-18"], 0, "NT AUTHORITY\\SYSTEM"),
+        (["S-1-5-21-1004336348-1177238915-682003330-512"], 0,
+         "sid\tS-1-5-21-1004336348-1177238915-682003330-512\tRID 512\tDomain Admins\t"),
+        (["S-1-5-21-1-2-3-1104"], 0, "Created account or group"),
+        (["S-1-5-21-1-2-3"], 0, "Domain or machine SID"),
+        (["S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"], 0, "NT SERVICE\\<service>"),
+        (["512"], 0, "rid\t512\tS-1-5-21-<domain>-RID\tDomain Admins\t"),
+        (["0x3e7"], 0, "logonid\t0x3E7\tlogon ID\tSYSTEM\t"),
+        (["logon", "10"], 0, "logon\t10\tlogon type\tRemoteInteractive\tcreds in LSASS: yes."),
+        (["logon", "99"], 1, ""),
+        (["uac", "66048"], 0, "uac\t0x200\tuserAccountControl\tNORMAL_ACCOUNT\t"),
+        (["uac", "0x410200"], 0, "DONT_REQ_PREAUTH"),
+        (["uac", "0x80000004"], 0, "(unknown bits)"),
+        (["uac", "nope"], 2, ""),
+        (["preauth", "0"], 0, "AS-REP roastable"),
+        (["status", "STATUS_ACCOUNT_RESTRICTION"], 0, "0xC000006E"),
+        (["status", "0x1"], 1, ""),
+        (["etype"], 0, "etype\t0x17\tencryption\tRC4-HMAC\t"),
+        (["group", "dns"], 0, "group\t-\tRID varies\tDnsAdmins\t"),
+        (["golden", "ticket"], 0, "event\t4769\t"),
+        (["DCSync"], 0, "event\t4662\t"),
+        (["4625"], 0, "\n"),                                          # piped: no expansion, one row
+        (["0"], 1, ""),                                              # numeric miss is not a search
+        (["zzqqxx"], 1, ""),
+        (["deadbeef"], 1, ""),
+        (["S-1-5-x"], 2, ""),
+        (["sid", "nope"], 2, ""),
+        (["-x"], 2, ""),
+        (["4625", "--bogus"], 2, ""),
+        (["\x1b[31mhi"], 1, ""),
+        (["--help"], 0, "Exit status"),
+    ]
+    env = dict(os.environ, NO_COLOR="1")
+    fails = 0
+    for args, code, want in cases:
+        r = subprocess.run([sys.executable, os.path.abspath(__file__)] + args,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, env=env)
+        if args == ["4625"] and want == "\n":
+            ok = r.returncode == 0 and r.stdout.count("\n") == 1
+        else:
+            ok = r.returncode == code and (r.stdout == want if want.endswith("\n") else want in r.stdout)
+        ok = ok and "\x1b" not in r.stdout + r.stderr
+        if not ok:
+            print(f"FAIL {safe(' '.join(args))}: exit {r.returncode} (want {code})\n"
+                  f"     out {r.stdout[:200]!r}\n     err {r.stderr[:200]!r}")
+            fails += 1
+    print(f"{len(cases)} cases, {fails} failures")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:  # whatwin event | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

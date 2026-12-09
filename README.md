@@ -34,9 +34,10 @@ whatport --help         # usage and examples for one tool
 | `whathash` | Python 3.7+, optional `hashcat` | Identify a hash, get the hashcat mode, john format and a ready command |
 | `whatnet` | Python 3.7+ | Subnet calculator, range to CIDR, merges, host lists and scope checks |
 | `whatenc` | Python 3.7+ (zstd needs 3.14) | Peel encoding layers (base64, hex, URL, rot13, gzip ...) and decode JWTs and Flask cookies |
+| `whatwin` | Python 3.7+ | Windows event IDs, NTSTATUS and Kerberos codes, SIDs, RIDs and userAccountControl flags, with attack and detection notes |
 | `whatwhat` | Python 3.6+ | List the installed tools and what they do |
 
-No pip installs: the Python tools use the standard library only. Every tool prints its usage with `--help`; whathash, whatnet, whatenc and whatwhat also check themselves with `--selftest`.
+No pip installs: the Python tools use the standard library only. Every tool prints its usage with `--help`; all but whatnum also check themselves with `--selftest`.
 
 ## Disclaimer
 
