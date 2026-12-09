@@ -11,6 +11,10 @@ whathash - identify a hash and get the hashcat mode / john format to crack it.
   whathash --hc 7 '<hash>'   force hashcat 7 or 8 numbering (default: detect, else show both)
   whathash --selftest        check every pattern against its example hash
 
+Also: pulls the NT hash out of secretsdump lines and the hash out of shadow lines (locked
+and passwordless accounts skipped), flags hashes of an empty password, decodes Cisco type 7
+(reversible, not a hash), says whether a JWT's alg is crackable at all, and reshapes input
+hashcat is picky about (MySQL *hash, Oracle S:, PostgreSQL md5, bare CRC32).
 Exit status: 0 identified, 1 nothing matched, 2 bad input.
 Piped output is TSV: input, mode, name, john format (one row per candidate).
 Modes, names and examples come from hashcat 7.1.2 and 8.1.0 sources; john formats

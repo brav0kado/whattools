@@ -9,6 +9,10 @@ whatnum - hashcat masks for mobile phone number formats, by country.
   whatnum 0821234567      identify a number and show matching masks
   whatnum za > za.hcmask  stdout not a tty -> raw .hcmask lines only
 
+Then: hashcat -a 3 -m 22000 capture.hc22000 za.hcmask   (WPA passwords that are phone numbers)
+Each country gets national, bare and international (with and without +) forms.
+Exit status: 0 found, 1 no match or bad input.
+
 Pattern mini-language (data table below):
   d       any digit            -> ?d
   [678]   digit class          -> ?1..?4 custom charset

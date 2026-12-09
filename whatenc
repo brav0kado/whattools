@@ -23,6 +23,10 @@ Output: on a terminal, the layers and the result (binary as a hex dump, control 
 shown escaped). Piped, the decoded bytes themselves, with the layer chain on stderr (-q hides
 it); JWTs and Flask cookies come out as one JSON object per token. -l gives TSV: input,
 layers, result (escaped). -o FILE writes the result to a new file.
+JWT notes: HS* gives the hashcat mode for the secret (16500), RS/ES/PS the alg-confusion
+test, jku/x5u/jwk/kid headers are pointed out; JWE shows only its header. Results also flag
+CTF flags, PEM, PHP serialized data, SAML, Java/.NET serialized objects and pickles.
+Decompression stops at 64 MiB of output, so a zip bomb is reported, not unpacked.
 Exit status: 0 decoded, 1 nothing to decode, 2 bad input.
 """
 import base64

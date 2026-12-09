@@ -19,6 +19,11 @@ Anything that takes addresses also reads them from a file or stdin, one per line
 (# comments ok). Scope entries can be comma separated; prefix one with ! to exclude it.
 Scope targets can be URLs, host:port or whole tool output lines: the first IP on the
 line is checked. Hostnames are never resolved.
+A target network only partly in scope, or holding an excluded address, is reported as partial
+and not printed. Zero-padded addresses (010.0.0.1) are refused in scope files: tools disagree
+on whether that is 10 or 8.
+Types flagged: RFC 1918, CGNAT/Tailscale, Docker bridge, link-local, cloud metadata
+(169.254.169.254), documentation ranges, IPv4 inside IPv6 (mapped, 6to4, NAT64).
 Exit status: 0 ok (scope check: something in scope), 1 nothing in scope, 2 bad input.
 Piped output is TSV, or plain lists for -l, splits, ranges, merges and scope checks.
 """
