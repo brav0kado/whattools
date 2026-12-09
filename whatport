@@ -7,12 +7,16 @@
 #   whatport 80 443 8080    several ports/ranges at once
 #   whatport -a             list everything
 #   whatport -s <term>      skip curated list, query /etc/services + nmap-services only
+#   whatport --selftest     run the built-in checks
 # Falls back to /etc/services and nmap-services when the curated list has no hit.
+# Piped output is TSV: port, protocol, name, notes (or source, for system database rows).
+# NO_COLOR is honoured.
 # Exit status: 0 found, 1 no match, 2 bad input.
 
 set -o pipefail
 
-if [[ -t 1 ]]; then
+TTY=0; [[ -t 1 ]] && TTY=1
+if (( TTY )) && [[ -z ${NO_COLOR-} ]]; then
   C_PORT=$'\e[1;32m'; C_PROTO=$'\e[36m'; C_NAME=$'\e[1;37m'; C_DIM=$'\e[2m'; C_RST=$'\e[0m'
 else
   C_PORT=; C_PROTO=; C_NAME=; C_DIM=; C_RST=
@@ -213,10 +217,17 @@ EOF
 }
 
 print_row() { # port proto name desc
-  printf '%s%-11s%s %s%-8s%s %s%-22s%s %s\n' \
-    "$C_PORT" "$1" "$C_RST" "$C_PROTO" "$2" "$C_RST" "$C_NAME" "$3" "$C_RST" "$4"
+  if (( TTY )); then
+    printf '%s%-11s%s %s%-8s%s %s%-22s%s %s\n' \
+      "$C_PORT" "$1" "$C_RST" "$C_PROTO" "$2" "$C_RST" "$C_NAME" "$3" "$C_RST" "$4"
+  else
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"
+  fi
   return 0
 }
+
+# Echoed input never puts control characters (escape sequences) on the terminal.
+safe() { local s=${1//[[:cntrl:]]/?}; (( ${#s} > 60 )) && s="${s:0:57}..."; printf '%s' "$s"; }
 
 die() { echo "whatport: $*" >&2; exit 2; }
 
@@ -258,25 +269,29 @@ curated_search() {
 
 # System fallback: /etc/services (+ nmap-services with open-frequency)
 system_lookup() {
-  local q=$1 lo=$2 hi=$3 out=""
-  echo "${C_DIM}-- system databases --${C_RST}"
+  local q=$1 lo=$2 hi=$3 out="" port proto name src
+  # Rows are built as TSV (port, proto, name, source) and printed through print_row.
   if [[ -n $lo ]]; then
     out=$(awk -v lo="$lo" -v hi="$hi" '
       !/^#/ && NF>=2 { split($2,a,"/"); if (a[1]+0>=lo && a[1]+0<=hi) {
-        c=""; for(i=3;i<=NF;i++) c=c" "$i; printf "%-11s %-8s %-22s /etc/services%s\n", a[1], a[2], $1, c } }' /etc/services 2>/dev/null)
+        c=""; for(i=3;i<=NF;i++) c=c" "$i; printf "%s\t%s\t%s\t/etc/services%s\n", a[1], a[2], $1, c } }' /etc/services 2>/dev/null)
     [[ -r $NMAP_SERVICES ]] && out+=$'\n'$(awk -v lo="$lo" -v hi="$hi" '
       !/^#/ && NF>=3 { split($2,a,"/"); if (a[1]+0>=lo && a[1]+0<=hi)
-        printf "%-11s %-8s %-22s nmap (open-freq %s)\n", a[1], a[2], $1, $3 }' "$NMAP_SERVICES")
+        printf "%s\t%s\t%s\tnmap (open-freq %s)\n", a[1], a[2], $1, $3 }' "$NMAP_SERVICES")
   else
-    out=$(grep -iE -- "$q" /etc/services 2>/dev/null | grep -v '^#' | awk '{split($2,a,"/"); printf "%-11s %-8s %-22s /etc/services\n", a[1], a[2], $1}')
+    out=$(grep -iE -- "$q" /etc/services 2>/dev/null | grep -v '^#' | awk '{split($2,a,"/"); printf "%s\t%s\t%s\t/etc/services\n", a[1], a[2], $1}')
     [[ -r $NMAP_SERVICES ]] && out+=$'\n'$(awk -v q="${q,,}" '!/^#/ && tolower($1) ~ q {
-        split($2,a,"/"); printf "%-11s %-8s %-22s nmap (open-freq %s)\n", a[1], a[2], $1, $3 }' "$NMAP_SERVICES" | head -50)
+        split($2,a,"/"); printf "%s\t%s\t%s\tnmap (open-freq %s)\n", a[1], a[2], $1, $3 }' "$NMAP_SERVICES" | head -50)
   fi
   # Dedupe on the whole line: `sort -n -u` compares only the numeric key and
   # silently drops the other protocols/sources for the same port.
-  out=$(sed '/^$/d' <<<"$out" | sort -k1,1n -k2 -u)
-  if [[ -n $out ]]; then echo "$out"; return 0; fi
-  echo "no match"; return 1
+  out=$(sed '/^$/d' <<<"$out" | sort -t $'\t' -k1,1n -k2 -u)
+  if [[ -z $out ]]; then echo "whatport: no match for $(safe "$q")" >&2; return 1; fi
+  (( TTY )) && echo "${C_DIM}-- system databases --${C_RST}"
+  while IFS=$'\t' read -r port proto name src; do
+    print_row "$port" "$proto" "$name" "$src"
+  done <<<"$out"
+  return 0
 }
 
 # Print the leading comment block (minus the shebang) as help.
@@ -291,22 +306,94 @@ port_lookup() {   # $1 port or range, $2 sys_only
   fi
 }
 
+# Runs this file as a subprocess per case and checks exit status and piped (TSV) stdout.
+selftest() {
+  local self tmp n=0 fails=0 rows
+  self=${BASH_SOURCE[0]}
+  # A bare name means `bash whatport`, found in the cwd or (bash's fallback) on PATH.
+  # The ./ also keeps a name starting with "-" from being read as a bash option.
+  if [[ $self != */* ]]; then
+    if [[ -f $self ]]; then self=./$self; else self=$(type -P -- "$self") || return 2; fi
+  fi
+  tmp=$(mktemp -d) || return 2
+  # EXIT (not RETURN) so Ctrl-C mid-run cleans up too; the path is baked in now
+  # because $tmp is local and gone by the time the trap fires.
+  # shellcheck disable=SC2064
+  trap "rm -rf -- $(printf %q "$tmp")" EXIT
+
+  t() {  # t <exit> <mode: = exact, ~ contains, ! lacks> <want> <args...>
+    local code=$1 mode=$2 want=$3 out err rc ok=1; shift 3
+    n=$((n + 1))
+    NO_COLOR=1 "$BASH" "$self" "$@" >"$tmp/out" 2>"$tmp/err" </dev/null
+    rc=$?; out=$(<"$tmp/out"); err=$(<"$tmp/err")
+    (( rc == code )) || ok=0
+    case $mode in
+      =) [[ $out == "$want" ]] || ok=0 ;;
+      '~') [[ $out == *"$want"* ]] || ok=0 ;;
+      !) [[ $out != *"$want"* ]] || ok=0 ;;
+    esac
+    [[ $out$err == *$'\e'* ]] && ok=0
+    if (( ! ok )); then
+      fails=$((fails + 1))
+      printf 'FAIL %s: exit %s (want %s, %s %q)\n     out %q\n     err %q\n' \
+        "$(safe "$*")" "$rc" "$code" "$mode" "$want" "${out:0:200}" "${err:0:200}"
+    fi
+  }
+
+  t 0 = $'445\ttcp\tmicrosoft-ds\tSMB direct; shares, relay (signing off), MS17-010, PrintNightmare, PetitPotam' 445
+  t 0 '~' $'445\ttcp\tmicrosoft-ds\t' 0445          # leading zero is decimal, not octal
+  t 0 '~' $'88\ttcp/udp\tkerberos\t' KERBEROS       # search is case-insensitive
+  t 0 '~' $'8080\ttcp\thttp-proxy\t' 8000-8100
+  t 0 ! $'8443\t' 8000-8100
+  t 0 '~' $'key reuse\n23\ttcp\ttelnet\t' 22 23     # piped: no blank line between lookups
+  t 0 '~' $'49152-65535\ttcp/udp\tephemeral\t' 50001  # a port inside a curated range row
+  t 0 '~' 'Exit status' --help
+  t 1 = '' zzqqxxjj
+  t 2 = '' 65536
+  t 2 = '' 100-90
+  t 2 = '' 0000065
+  t 2 = '' 80 99999                                 # bad input rejected before any output
+  t 2 = '' '('
+  t 2 = '' -x
+  t 2 = '' smb -x
+  t 2 = '' -s
+  t 2 = '' --selftest extra
+  t 2 = '' $'\e[31m('                               # escape sequence not echoed back
+  if grep -qE '^ssh[[:space:]]+22/tcp' /etc/services 2>/dev/null; then
+    t 0 '~' $'22\ttcp\tssh\t/etc/services' -s 22
+  fi
+
+  n=$((n + 1))
+  rows=$(NO_COLOR=1 "$BASH" "$self" -a </dev/null | grep -c $'^[0-9][0-9-]*\t[a-z/]*\t[^\t]*\t[^\t]')
+  if [[ $rows != "$(data | grep -c .)" ]]; then
+    fails=$((fails + 1)); echo "FAIL -a: $rows well-formed TSV rows, want $(data | grep -c .)"
+  fi
+
+  echo "$n cases, $fails failures"
+  (( fails == 0 ))
+}
+
 main() {
   local sys_only=0
   case $1 in
     -h|--help|"") usage; exit 0 ;;
     -a|--all) while IFS='|' read -r p pr n d; do print_row "$p" "$pr" "$n" "$d"; done < <(data); exit 0 ;;
+    --selftest) (( $# == 1 )) || die "--selftest takes no arguments"; selftest; exit ;;
     -s|--system) sys_only=1; shift; (( $# )) || die "-s needs a port, range or search term" ;;
   esac
 
-  # All args are ports/ranges: look each one up. Otherwise join them into one search term.
   local arg all_ports=1 rc=1 first=1
+  for arg; do
+    [[ $arg == -* ]] && die "unknown option $(safe "$arg") (try --help)"
+  done
+
+  # All args are ports/ranges: look each one up. Otherwise join them into one search term.
   for arg; do is_port_arg "$arg" || { all_ports=0; break; }; done
 
   if (( all_ports )); then
     for arg; do port_bounds "$arg"; done   # reject bad input before printing anything
     for arg; do
-      (( first )) || echo
+      (( first || ! TTY )) || echo         # blank line between lookups on a terminal only
       first=0
       port_lookup "$arg" "$sys_only" && rc=0
     done
@@ -314,7 +401,7 @@ main() {
   fi
 
   local q=$*
-  valid_regex "$q" || die "invalid regex: $q"
+  valid_regex "$q" || die "invalid regex: $(safe "$q")"
   if (( sys_only )); then
     system_lookup "$q"
   else
