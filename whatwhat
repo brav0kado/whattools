@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""
+whatwhat - list the whattools you have and what each one does.
+
+  whatwhat                list every tool on your PATH, plus any beside this script
+  whatwhat hash           only tools whose name or description matches (case-insensitive)
+  whatwhat --selftest     run the built-in checks
+
+Then run <tool> --help for its usage.
+
+Tools are found by reading files, never by running them: a whattools script is a
+what* file with a Python or Bash shebang whose header line reads "whatX - description".
+Run from a clone of the repo, it also lists the tools you have not installed, and the
+installed ones that differ from the repo copy (out of date, or edited).
+Piped output is TSV: tool, status (installed, not installed, differs), path, description.
+Exit status: 0 listed, 1 nothing found, 2 bad input.
+"""
+import os
+import re
+import shutil
+import sys
+import textwrap
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+NAME_RE = re.compile(r"what[a-z0-9]+")
+HEAD_RE = re.compile(r"(?:#\s*)?(what[a-z0-9]+) - (\S.*)")
+SELF = "whatwhat"
+
+
+def die(msg):
+    print(f"whatwhat: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def col(s, c):
+    return f"\033[{c}m{s}\033[0m" if COLOR else s
+
+
+def safe(s, n=300):
+    """Descriptions come from files on PATH: no control characters reach the terminal."""
+    s = "".join(c if c.isprintable() else "?" for c in s)
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def describe(path):
+    """The description from a whattools header, or None if the file isn't one."""
+    name = os.path.basename(path)
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    first = head.split(b"\n", 1)[0]
+    if not first.startswith(b"#!") or not re.search(rb"\b(?:python3?|bash|sh)\b", first):
+        return None
+    for line in head.decode("utf-8", "replace").splitlines()[1:12]:
+        m = HEAD_RE.fullmatch(line.strip().lstrip('r"').strip())
+        if m and m.group(1) == name:
+            return m.group(2).strip().rstrip(".")
+    return None
+
+
+def scan(folder):
+    """{name: path} for the whattools in one folder."""
+    found = {}
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return found
+    for name in names:
+        p = os.path.join(folder, name)
+        if NAME_RE.fullmatch(name) and name != SELF and os.path.isfile(p) and describe(p) is not None:
+            found[name] = p
+    return found
+
+
+def same(a, b):
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+
+
+def collect():
+    """[(name, status, path, description)]. The PATH copy is the one the shell runs;
+    the copy beside this script (a repo clone) shows what isn't installed or is stale."""
+    installed = {}
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d and os.path.isabs(d):  # an empty or relative entry means the current folder: skip it
+            for name, p in scan(d).items():
+                if os.access(p, os.X_OK):
+                    installed.setdefault(name, p)
+    here = os.path.dirname(os.path.realpath(__file__))
+    local = scan(here)
+    rows = []
+    for name in sorted(set(installed) | set(local)):
+        if name not in installed:
+            status, path = "not installed", local[name]
+        elif name in local and os.path.realpath(local[name]) != os.path.realpath(installed[name]) \
+                and not same(local[name], installed[name]):
+            status, path = "differs", installed[name]
+        else:
+            status, path = "installed", installed[name]
+        rows.append((name, status, path, describe(path) or ""))
+    return rows, here
+
+
+def show(rows, here):
+    width = max(len(r[0]) for r in rows)
+    cols = shutil.get_terminal_size((100, 20)).columns
+    wrap = max(30, cols - width - 4)
+    for name, status, path, desc in rows:
+        lines = textwrap.wrap(safe(desc), wrap) or [""]
+        print(f"  {col(name.ljust(width), '1;32' if status == 'installed' else '1;33')}  {lines[0]}")
+        for ln in lines[1:]:
+            print(" " * (width + 4) + ln)
+        if status == "not installed":
+            print(col(f"{' ' * (width + 4)}not installed: install -m 755 {safe(path)} ~/.local/bin/", "2"))
+        elif status == "differs":
+            print(col(f"{' ' * (width + 4)}{safe(path)} differs from the copy in {safe(here)}", "33"))
+    print(col("run <tool> --help for usage", "2"))
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if argv == ["--selftest"]:
+        return selftest()
+    if len(argv) > 1:
+        die("give at most one search term (try --help)")
+    if argv and argv[0].startswith("-"):
+        die(f"unknown option {safe(argv[0], 40)} (try --help)")
+    rows, here = collect()
+    if argv:
+        t = argv[0].lower()
+        rows = [r for r in rows if t in r[0].lower() or t in r[3].lower()]
+    if not rows:
+        print("whatwhat: no whattools found" + (f" matching {safe(argv[0], 40)}" if argv else " on PATH"),
+              file=sys.stderr)
+        return 1
+    if TTY:
+        show(rows, here)
+    else:
+        for r in rows:
+            print("\t".join(safe(x) for x in r))
+    return 0
+
+
+def selftest():
+    import subprocess
+    import tempfile
+    fails = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        repo, bin_ = os.path.join(tmp, "repo"), os.path.join(tmp, "bin")
+        os.mkdir(repo)
+        os.mkdir(bin_)
+
+        def put(folder, name, text, mode=0o755):
+            p = os.path.join(folder, name)
+            with open(p, "wb") as f:
+                f.write(text)
+            os.chmod(p, mode)
+
+        py = b'#!/usr/bin/env python3\n"""\nwhatfoo - does foo things.\n"""\n'
+        put(repo, "whatfoo", py)
+        put(bin_, "whatfoo", py)                                            # installed, same
+        put(repo, "whatbar", b"#!/usr/bin/env bash\n# whatbar - bar lookup\n")
+        put(bin_, "whatbar", b"#!/usr/bin/env bash\n# whatbar - bar lookup\necho old\n")  # differs
+        put(repo, "whatbaz", b'#!/usr/bin/env python3\nr"""\nwhatbaz - \x1b[31mbaz\n"""\n')  # not installed
+        put(bin_, "whatis", b"\x7fELF\x02\x01\x01" + b"\0" * 64)           # not a whattool
+        put(bin_, "whatnope", b"#!/usr/bin/env bash\n# whatelse - wrong name\n")
+        put(bin_, "whatnox", b"#!/usr/bin/env bash\n# whatnox - not executable\n", 0o644)
+        put(bin_, "whatperl", b"#!/usr/bin/perl\n# whatperl - other language\n")
+        with open(os.path.realpath(__file__), "rb") as f:
+            put(repo, SELF, f.read())
+        env = dict(os.environ, PATH=bin_, NO_COLOR="1")
+        cases = [  # (args, exit, expected stdout)
+            ([], 0, f"whatbar\tdiffers\t{bin_}/whatbar\tbar lookup\n"
+                    f"whatbaz\tnot installed\t{repo}/whatbaz\t?[31mbaz\n"
+                    f"whatfoo\tinstalled\t{bin_}/whatfoo\tdoes foo things\n"),
+            (["FOO"], 0, f"whatfoo\tinstalled\t{bin_}/whatfoo\tdoes foo things\n"),
+            (["lookup"], 0, f"whatbar\tdiffers\t{bin_}/whatbar\tbar lookup\n"),
+            (["zzz"], 1, ""),
+            (["-x"], 2, ""),
+            (["a", "b"], 2, ""),
+        ]
+        for args, code, want in cases:
+            r = subprocess.run([sys.executable, os.path.join(repo, SELF)] + args, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            got = r.stdout.decode()
+            if r.returncode != code or (want and got != want):
+                fails += 1
+                print(f"FAIL {args}: exit {r.returncode} (want {code})\n{got!r}\nwant {want!r}")
+        # the empty PATH entry (current folder) is never searched
+        r = subprocess.run([sys.executable, os.path.join(repo, SELF)], cwd=bin_,
+                           env=dict(os.environ, PATH=":/nonexistent"), stdout=subprocess.PIPE)
+        if b"whatbar\tdiffers" in r.stdout or b"\tinstalled\t" in r.stdout:
+            fails += 1
+            print(f"FAIL empty PATH entry searched: {r.stdout!r}")
+    print(f"{len(cases) + 1} cases, {fails} failures")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
