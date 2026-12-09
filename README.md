@@ -23,6 +23,7 @@ To remove a tool, delete it from `~/.local/bin`.
 | [`whatport`](#whatport) | Bash | Bash 4+, optional `nmap` | Port and service lookup with pentest-oriented notes |
 | [`whatnum`](#whatnum) | Python 3 | Python 3.6+, nothing else | Hashcat masks for mobile phone number formats, by country |
 | [`whathash`](#whathash) | Python 3 | Python 3.7+, optional `hashcat` | Identify a hash, get the hashcat mode, john format and a ready command |
+| [`whatnet`](#whatnet) | Python 3 | Python 3.7+, nothing else | Subnet calculator, range to CIDR, merges, host lists and scope checks |
 
 No pip installs: the Python tools use the standard library only.
 
@@ -92,6 +93,39 @@ Piped output is TSV (hash, mode, name, john format), one row per candidate. `wha
 Exit status: 0 identified, 1 nothing matched, 2 bad input.
 
 Needs: Python 3.7+, standard library only. Optional: `hashcat`, for version-matched mode numbers.
+
+### whatnet
+
+Subnet calculator for IPv4 and IPv6, with the extras that come up on engagements: turning ranges into CIDRs, listing hosts for tools, and checking targets against a scope list.
+
+```bash
+whatnet 10.10.14.5/23              # network, netmask, wildcard, host range, broadcast, type
+whatnet 10.0.0.0 255.255.254.0     # netmask or wildcard as a second word
+whatnet 10.0.0.5                   # one address: type, PTR name, integer/hex/octal/IPv6 forms
+whatnet 0x7f.1                     # odd forms decoded the way curl and browsers read them
+whatnet 10.0.0.0/24 /26            # split into /26s
+whatnet 10.0.0.1-10.0.0.50         # range to the smallest CIDR list (10.0.0.1-50 works too)
+whatnet -m a/25 b/25 c/24          # merge overlapping and adjacent networks
+whatnet -l 10.0.0.0/28 > hosts.txt # every usable host, one per line
+whatnet 10.0.0.5 in scope.txt      # is it in scope?
+cat httpx.txt | whatnet in scope.txt > inscope.txt   # keep only in-scope lines
+```
+
+Scope checks:
+
+- Scope entries are CIDRs, ranges or IPs, given as arguments or in a file, one per line or comma separated, with `#` comments. Prefix an entry with `!` to exclude it (`!10.0.0.9`).
+- Targets can be bare IPs, CIDRs, URLs, `host:port`, `[v6]:port` or whole lines of tool output: the first IP on the line is checked and the original line is printed if it is in scope.
+- A target network that is only partly inside scope, or contains an excluded address, is reported as partial and not printed.
+- Hostnames are never resolved, so a line with no IP is skipped and counted.
+- Zero-padded addresses like `010.0.0.1` are refused in scope files, because tools disagree on whether that is decimal 10 or octal 8.
+
+Address types flag the ones that matter for testing: RFC 1918, CGNAT and Tailscale, Docker's bridge, link-local, the cloud metadata address `169.254.169.254`, documentation ranges, and IPv4 addresses hidden inside IPv6 (mapped, 6to4, NAT64).
+
+Piped output is TSV for lookups (input, network, netmask, first, last, broadcast, usable, type; addresses get input, address, integer, hex, PTR, type) and a plain list for everything else. `-l` and splits stop at about a million lines, so a typo can't fill the disk. `whatnet --selftest` runs the built-in checks.
+
+Exit status: 0 ok (scope check: at least one target in scope), 1 nothing in scope, 2 bad input.
+
+Needs: Python 3.7+, standard library only.
 
 ## Disclaimer
 

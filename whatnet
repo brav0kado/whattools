@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""
+whatnet - subnet calculator: ranges, splits, merges and scope checks, IPv4 and IPv6.
+
+  whatnet 10.10.14.5/23           network, mask, host range, broadcast, type
+  whatnet 10.0.0.0 255.255.254.0  netmask (or wildcard) as the second word works too
+  whatnet 10.0.0.5 /23            so does a bare prefix
+  whatnet 10.0.0.5                one address: type, PTR name, integer/hex/octal forms
+  whatnet 0x7f.1                  and back: odd forms read the way curl and browsers do
+  whatnet 10.0.0.0/24 /26         split into /26s
+  whatnet 10.0.0.1-10.0.0.50      range -> smallest CIDR list (nmap style 10.0.0.1-50 too)
+  whatnet -m a/25 b/25 ...        merge: collapse overlapping/adjacent networks
+  whatnet -l 10.0.0.0/29          list every usable host, one per line (for tools)
+  whatnet 10.0.0.5 in scope.txt   scope check against CIDRs/ranges/IPs (args or a file)
+  cat ips | whatnet in scope.txt  print only the in-scope lines
+  whatnet --selftest              run the built-in checks
+
+Anything that takes addresses also reads them from a file or stdin, one per line
+(# comments ok). Scope entries can be comma separated; prefix one with ! to exclude it.
+Scope targets can be URLs, host:port or whole tool output lines: the first IP on the
+line is checked. Hostnames are never resolved.
+Exit status: 0 ok (scope check: something in scope), 1 nothing in scope, 2 bad input.
+Piped output is TSV, or plain lists for -l, splits, ranges, merges and scope checks.
+"""
+import ipaddress as ipa
+import os
+import re
+import socket
+import sys
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+LIST_CAP = 1 << 20  # -l and splits refuse more lines than this, so a typo'd /8 can't fill the disk
+
+
+def die(msg, code=2):
+    print(f"whatnet: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"whatnet: {msg}", file=sys.stderr)
+
+
+def col(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else s
+
+
+def safe(s, limit=60):
+    """Input gets echoed back: strip control chars so a crafted line can't
+    inject terminal escape sequences."""
+    s = "".join(c if c.isprintable() else "?" for c in s)
+    return s[:limit - 3] + "..." if len(s) > limit else s
+
+
+# ---------- special ranges ----------
+# Most specific first: the first containing entry names the address.
+SPECIAL = [(ipa.ip_network(n), d) for n, d in [
+    ("169.254.169.254/32", "cloud metadata service (AWS/GCP/Azure/OpenStack): classic SSRF target"),
+    ("172.17.0.0/16", "private (RFC 1918), Docker's default bridge"),
+    ("100.100.100.100/32", "Tailscale MagicDNS resolver"),
+    ("10.0.0.0/8", "private (RFC 1918)"),
+    ("172.16.0.0/12", "private (RFC 1918)"),
+    ("192.168.0.0/16", "private (RFC 1918)"),
+    ("100.64.0.0/10", "shared address space / CGNAT (RFC 6598), also Tailscale"),
+    ("127.0.0.0/8", "loopback"),
+    ("169.254.0.0/16", "link-local (APIPA: DHCP failed)"),
+    ("0.0.0.0/8", "\"this network\"; 0.0.0.0 often reaches localhost (SSRF bypass)"),
+    ("192.0.2.0/24", "documentation (TEST-NET-1)"),
+    ("198.51.100.0/24", "documentation (TEST-NET-2)"),
+    ("203.0.113.0/24", "documentation (TEST-NET-3)"),
+    ("198.18.0.0/15", "benchmarking (RFC 2544)"),
+    ("192.0.0.0/24", "IETF protocol assignments"),
+    ("192.88.99.0/24", "deprecated 6to4 relay anycast"),
+    ("224.0.0.0/4", "multicast"),
+    ("255.255.255.255/32", "limited broadcast"),
+    ("240.0.0.0/4", "reserved (class E)"),
+    ("::1/128", "loopback"),
+    ("::/128", "unspecified"),
+    ("::ffff:0:0/96", "IPv4-mapped IPv6"),
+    ("64:ff9b::/96", "NAT64 well-known prefix"),
+    ("2001:db8::/32", "documentation"),
+    ("2002::/16", "6to4"),
+    ("2001::/32", "Teredo"),
+    ("fc00::/7", "unique local (ULA), the IPv6 private range"),
+    ("fe80::/10", "link-local"),
+    ("ff00::/8", "multicast"),
+]]
+
+
+NAT64 = ipa.ip_network("64:ff9b::/96")
+
+
+def within(a, b):
+    """a is inside b. ipaddress raises on mixed versions; mixed is simply 'no'."""
+    return a.version == b.version and a.subnet_of(b)
+
+
+def meets(a, b):
+    return a.version == b.version and a.overlaps(b)
+
+
+def kind(net):
+    """Description of the special range containing net, or public/unallocated."""
+    for n, d in SPECIAL:
+        if within(net, n):
+            return d
+    for n, _ in SPECIAL:  # net bigger than a special range: say it overlaps
+        if meets(net, n):
+            return "mixed: overlaps special ranges"
+    return "public" if net.network_address.is_global else "reserved"
+
+
+# ---------- parsing ----------
+# inet_aton's grammar: 1 to 4 parts, each decimal, 0-prefixed octal or 0x hex.
+LEGACY = re.compile(r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}", re.I)
+# A zero-padded IPv4 part (010.0.0.1). Python before 3.9.5 read it as decimal,
+# inet_aton reads it as octal (CVE-2021-29921): refuse it in every strict parse
+# so the answer never depends on the Python version.
+PADDED = re.compile(r"(?<![0-9a-fA-F:])0\d")
+
+
+def padded(a):
+    return bool(PADDED.search(a.split("/")[0]))
+
+
+def parse_addr(a, legacy=False):
+    """IP literal. With legacy, also the forms inet_aton accepts (2130706433,
+    0x7f000001, 0177.0.0.1, 127.1, 10.0.0.010), read the way curl, browsers
+    and most HTTP clients read them. Scope checks never use legacy: a
+    zero-padded 010.0.0.1 in a scope file is ambiguous and must not be guessed."""
+    if not padded(a):
+        try:
+            return ipa.ip_address(a)
+        except ValueError:
+            pass
+    if legacy and LEGACY.fullmatch(a):
+        try:
+            return ipa.IPv4Address(socket.inet_aton(a))
+        except OSError:
+            return None
+    return None
+
+
+def parse_net(a):
+    """CIDR (host bits allowed) or addr/netmask or addr/wildcard. Returns
+    (interface, network) or None."""
+    if "/" not in a or padded(a):
+        return None
+    try:
+        i = ipa.ip_interface(a)
+    except ValueError:
+        return None
+    return i, i.network
+
+
+def parse_range(a):
+    """a-b, or nmap last-octet form 10.0.0.1-50. Returns (first, last) or None."""
+    m = re.fullmatch(r"([^-\s]+)-([^-\s]+)", a)
+    if not m or padded(a):
+        return None
+    lo, hi = m.groups()
+    try:
+        first = ipa.ip_address(lo)
+    except ValueError:
+        return None
+    if first.version == 4 and re.fullmatch(r"\d{1,3}", hi):
+        hi = lo.rsplit(".", 1)[0] + "." + hi
+    try:
+        last = ipa.ip_address(hi)
+    except ValueError:
+        return None
+    if last.version != first.version or last < first:
+        return None
+    return first, last
+
+
+def as_nets(a):
+    """Networks covered by a CIDR, range or single IP (strict forms only), or None."""
+    p = parse_net(a)
+    if p:
+        return [p[1]]
+    r = parse_range(a)
+    if r:
+        return list(ipa.summarize_address_range(*r))
+    ip = parse_addr(a)
+    if ip:
+        return [ipa.ip_network(ip)]
+    return None
+
+
+def is_mask(m):
+    """Dotted IPv4 netmask or wildcard (hostmask)."""
+    if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", m):
+        return False
+    try:
+        ipa.ip_interface("0.0.0.0/" + m)
+        return True
+    except ValueError:
+        return False
+
+
+# ---------- input ----------
+def strip_comment(line):
+    """Drop # comments: a # at line start or after whitespace (a # inside a URL stays)."""
+    return re.sub(r"(?:^|\s)#.*", "", line).strip()
+
+
+def read_items(path):
+    """Non-empty, non-comment lines of a file or '-' (stdin), as (source, text).
+    Inline comments and surrounding whitespace are dropped."""
+    if path == "-":
+        f, label = sys.stdin, "stdin"
+    else:
+        try:
+            f, label = open(path, errors="replace"), path
+        except OSError as e:
+            die(f"{safe(path)}: {e.strerror}")
+    try:
+        return [(f"{label}:{n}", t) for n, t in
+                ((n, strip_comment(l)) for n, l in enumerate(f, 1)) if t]
+    finally:
+        if f is not sys.stdin:
+            f.close()
+
+
+def expand(args, split=False):
+    """Args as (source, text): files and '-' are read line by line, anything
+    else is taken literally. split also breaks items on commas and whitespace."""
+    items = []
+    for a in args:
+        got = read_items(a) if a == "-" or os.path.isfile(a) else [("arg", a)]
+        for src, t in got:
+            items.extend((src, x) for x in (re.split(r"[\s,]+", t) if split else [t]) if x)
+    return items
+
+
+def gather(args, split=False):
+    """expand(args), or stdin when there are no args. None: nothing to read."""
+    if args:
+        return expand(args, split)
+    if sys.stdin.isatty():
+        return None
+    return expand(["-"], split)
+
+
+# ---------- views ----------
+def usable(net):
+    """(first, last, count) of usable addresses. IPv4 loses network and
+    broadcast below /31; /31 is point-to-point (RFC 3021); IPv6 has no broadcast."""
+    if net.version == 4 and net.prefixlen < 31:
+        return net.network_address + 1, net.broadcast_address - 1, net.num_addresses - 2
+    return net.network_address, net.broadcast_address, net.num_addresses
+
+
+def count(n):
+    """1,024 or, for the huge IPv6 counts, 2^64."""
+    if n >= 1 << 32 and n & (n - 1) == 0:
+        return f"2^{n.bit_length() - 1}"
+    return f"{n:,}"
+
+
+def block(title, pairs):
+    print(col(title, "1"))
+    w = max(len(k) for k, _ in pairs)
+    for k, v in pairs:
+        print(f"  {col(k.ljust(w), '2')}  {v}")
+
+
+def show_net(text, iface, net):
+    first, last, n = usable(net)
+    t = kind(net)
+    if not TTY:
+        mask = str(net.netmask) if net.version == 4 else ""
+        bc = str(net.broadcast_address) if net.version == 4 and net.prefixlen < 31 else ""
+        print("\t".join([safe(text), str(net), mask, str(first), str(last), bc, str(n), t]))
+        return
+    pairs = []
+    if iface.ip != net.network_address:
+        pairs.append(("address", f"{iface.ip}  (host bits set)"))
+    pairs.append(("network", str(net)))
+    if net.version == 4:
+        pairs.append(("netmask", f"{net.netmask}  (wildcard {net.hostmask})"))
+        if net.prefixlen == 32:
+            pairs.append(("hosts", f"{first}  (single host)"))
+        elif net.prefixlen == 31:
+            pairs.append(("hosts", f"{first} - {last}  (2 usable, point-to-point, no broadcast)"))
+        else:
+            pairs.append(("hosts", f"{first} - {last}  ({count(n)} usable)"))
+            pairs.append(("broadcast", str(net.broadcast_address)))
+    else:
+        pairs.append(("range", f"{first} - {last}"))
+        pairs.append(("addresses", count(n)))
+    pairs.append(("type", col(t, "36")))
+    block(safe(text), pairs)
+
+
+def show_addr(text, ip):
+    t = kind(ipa.ip_network(ip))
+    i = int(ip)
+    hexform = f"0x{i:08x}" if ip.version == 4 else f"0x{i:032x}"
+    if not TTY:
+        print("\t".join([safe(text), str(ip), str(i) if ip.version == 4 else "",
+                         hexform, ip.reverse_pointer, t]))
+        return
+    pairs = []
+    if str(ip) != text:
+        note = "" if ip.version == 6 else "  (non-standard form, read the way curl and browsers read it)"
+        pairs.append(("address", f"{ip}{note}"))
+    pairs.append(("type", col(t, "36")))
+    if ip.version == 4:
+        octs = ip.packed
+        pairs += [
+            ("integer", str(i)),
+            ("hex", f"{hexform}  ({'.'.join(f'0x{o:x}' for o in octs)})"),
+            ("octal", ".".join(f"0{o:o}" for o in octs)),
+            ("ipv6", f"::ffff:{ip}"),
+        ]
+    else:
+        pairs.append(("exploded", ip.exploded))
+        nat64 = ipa.IPv4Address(i & 0xFFFFFFFF) if within(ipa.ip_network(ip), NAT64) else None
+        v4 = ip.ipv4_mapped or ip.sixtofour or nat64
+        if v4:
+            pairs.append(("ipv4", f"{v4}  ({kind(ipa.ip_network(v4))})"))
+        if ip.teredo:
+            pairs.append(("teredo", f"server {ip.teredo[0]}, client {ip.teredo[1]}"))
+    pairs.append(("ptr", ip.reverse_pointer))
+    block(safe(text), pairs)
+
+
+def show_list(title, nets, hosts=False):
+    """CIDR list: TTY gets a header and each block's span, pipes get the bare
+    CIDRs. hosts: show the usable range (splits) rather than every address
+    (ranges and merges, where network and broadcast are part of the set)."""
+    if not TTY:
+        for n in nets:
+            print(n)
+        return
+    print(col(title, "1"))
+    w = max(len(str(n)) for n in nets)
+    for n in nets:
+        first, last, c = usable(n) if hosts else (n.network_address, n.broadcast_address, n.num_addresses)
+        rng = str(first) if c == 1 else f"{first} - {last}"
+        print(f"  {str(n).ljust(w)}  {col(rng, '2')}")
+
+
+# ---------- modes ----------
+def info(items):
+    bad = False
+    for src, a in items:
+        p = parse_net(a)
+        r = parse_range(a) if not p else None
+        ip = parse_addr(a, legacy=True) if not p and not r else None
+        if p:
+            show_net(a, *p)
+        elif r:
+            nets = list(ipa.summarize_address_range(*r))
+            total = int(r[1]) - int(r[0]) + 1
+            show_list(f"{safe(a)}  {count(total)} addresses in {len(nets)} CIDRs", nets)
+        elif ip:
+            show_addr(a, ip)
+        else:
+            where = "" if src == "arg" else f"{src}: "
+            warn(f"{where}not an IP, CIDR, netmask pair or range: {safe(a)}")
+            bad = True
+            continue
+        if TTY and len(items) > 1:
+            print()
+    return 2 if bad else 0
+
+
+def split(a, prefix):
+    p = parse_net(a)
+    if not p:
+        die(f"not a network: {safe(a)}")
+    net = p[1]
+    if not net.prefixlen <= prefix <= net.max_prefixlen:
+        die(f"can't split /{net.prefixlen} into /{prefix}: pick /{net.prefixlen} to /{net.max_prefixlen}")
+    k = prefix - net.prefixlen
+    if k > 20:  # 2^20 == LIST_CAP; checked as an exponent so /0 into /128 never builds an int
+        die(f"{net} into /{prefix} is 2^{k} subnets; the limit is {LIST_CAP:,}")
+    subs = list(net.subnets(new_prefix=prefix))
+    _, _, each = usable(subs[0])
+    show_list(f"{net} -> {len(subs):,} x /{prefix}  ({count(each)} usable each)", subs, hosts=True)
+    return 0
+
+
+def merge(args):
+    items = gather(args, split=True)
+    if items is None:
+        die("usage: whatnet -m <cidr|range|ip>... (or pipe them in)")
+    nets = []
+    for src, a in items:
+        got = as_nets(a)
+        if got is None:
+            die(f"{'' if src == 'arg' else src + ': '}not an IP, CIDR or range: {safe(a)}")
+        nets.extend(got)
+    out = []
+    for v in (4, 6):
+        out.extend(ipa.collapse_addresses(n for n in nets if n.version == v))
+    if not out:
+        die("nothing to merge")
+    show_list(f"{len(items)} in -> {len(out)} out", out)
+    return 0
+
+
+def list_hosts(args):
+    items = gather(args, split=True)
+    if items is None:
+        die("usage: whatnet -l <cidr|range|ip>... (or pipe them in)")
+    spans = {4: [], 6: []}
+    total = 0
+    for src, a in items:
+        p = parse_net(a)
+        r = parse_range(a) if not p else None
+        ip = parse_addr(a) if not p and not r else None
+        if p:
+            lo, hi, _ = usable(p[1])
+        elif r:
+            lo, hi = r  # an explicit range means every address in it
+        elif ip:
+            lo = hi = ip
+        else:
+            die(f"{'' if src == 'arg' else src + ': '}not an IP, CIDR or range: {safe(a)}")
+        total += int(hi) - int(lo) + 1
+        if total > LIST_CAP:
+            die(f"more than {LIST_CAP:,} hosts; give a smaller network or use the CIDR directly "
+                "(nmap, masscan and friends take CIDRs)")
+        spans[lo.version].append((int(lo), int(hi)))
+    # Overlapping inputs would list a host twice: merge the spans, print sorted.
+    for v, cls in ((4, ipa.IPv4Address), (6, ipa.IPv6Address)):
+        merged = []
+        for lo, hi in sorted(spans[v]):
+            if merged and lo <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        out = sys.stdout
+        for lo, hi in merged:
+            out.write("".join(f"{cls(i)}\n" for i in range(lo, hi + 1)))
+    return 0
+
+
+URL = re.compile(r"[a-z][a-z0-9+.-]*://(?:[^@/?#]*@)?(\[[^\]]*\]|[^/?#:]*)", re.I)
+
+
+def target_of(tok):
+    """Networks from a target token: CIDR, range, IP, URL, host:port or [v6]:port."""
+    m = URL.match(tok)
+    if m:
+        tok = m.group(1)
+    m = re.fullmatch(r"\[([^\]]+)\](?::\d+)?", tok)
+    if m:
+        tok = m.group(1)
+    elif re.fullmatch(r"[\d.]+:\d+", tok):
+        tok = tok.rsplit(":", 1)[0]
+    return as_nets(tok.strip("()<>,;'\""))
+
+
+def target_of_line(line):
+    """The first token on the line that is an address: handles bare lists,
+    httpx/nuclei URLs and 'Host: 10.0.0.5 ()' style tool output alike."""
+    for tok in line.split():
+        nets = target_of(tok)
+        if nets:
+            return tok, nets
+    return None, None
+
+
+def build_scope(items):
+    inc, exc = [], []
+    for src, a in items:
+        neg = a.startswith("!")
+        nets = as_nets(a[1:] if neg else a)
+        if nets is None:
+            b = a.lstrip("!")
+            hint = " (zero-padded or legacy forms are refused in scope)" if padded(b) or parse_addr(b, True) else ""
+            die(f"{'' if src == 'arg' else src + ': '}scope entry is not an IP, CIDR or range: {safe(a)}{hint}")
+        label = safe(a) if src == "arg" else f"{safe(a)} ({src})"
+        (exc if neg else inc).extend((n, label) for n in nets)
+    if not inc:
+        die("scope has no in-scope entries (only exclusions)")
+    return inc, exc
+
+
+def classify(tnets, inc, exc, merged):
+    """('in'|'partial'|'excluded'|'out', reason) for a target covering tnets."""
+    for n, lab in exc:
+        if any(meets(t, n) for t in tnets):
+            if all(within(t, n) for t in tnets):
+                return "excluded", lab
+            return "partial", f"contains excluded {lab}"
+    if all(any(within(t, n) for n in merged) for t in tnets):
+        hits = {lab for t in tnets for n, lab in inc if within(t, n)}
+        return "in", ", ".join(sorted(hits)) if hits else "spans adjacent scope entries"
+    if any(meets(t, n) for t in tnets for n, _ in inc):
+        return "partial", "only partly inside scope"
+    return "out", ""
+
+
+def scope_check(args):
+    i = args.index("in")
+    targets, scope = args[:i], args[i + 1:]
+    if not scope:
+        die("usage: whatnet <targets...> in <scope file or CIDRs...>")
+    inc, exc = build_scope(expand(scope, split=True))
+    merged = []
+    for v in (4, 6):
+        merged.extend(ipa.collapse_addresses(n for n, _ in inc if n.version == v))
+    if not targets and sys.stdin.isatty():
+        die("no targets: give them before 'in' or pipe them in")
+    lines = expand(targets or ["-"])
+
+    colors = {"in": "32", "partial": "33", "excluded": "35", "out": "31", "skip": "2"}
+    tally = dict.fromkeys(colors, 0)
+    for _, line in lines:
+        tok, tnets = target_of_line(line)
+        if tnets is None:
+            status, reason = "skip", "no IP on the line (hostnames are not resolved)"
+        else:
+            status, reason = classify(tnets, inc, exc, merged)
+        tally[status] += 1
+        if TTY:
+            shown = safe(tok if tok else line, 40)
+            print(f"{col(status.upper().ljust(8), colors[status])} {shown.ljust(20)}  {col(reason, '2')}")
+        elif status == "in":
+            print(line)
+    summary = ", ".join(f"{v} {k}" for k, v in tally.items() if v)
+    if TTY:
+        print(col(summary, "2"))
+    elif tally["in"] != len(lines):
+        warn(f"{summary} (only 'in' lines printed)")
+    return 0 if tally["in"] else 1
+
+
+# ---------- selftest ----------
+def selftest():
+    import subprocess
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+        f.write("# scope\n10.0.0.0/24, 10.0.1.0/24   # lab\n!10.0.0.9\n2001:db8::/32\n")
+        scopefile = f.name
+    cases = [  # (args, stdin, exit, expected stdout: exact if it ends in \n, else substring)
+        (["10.10.14.5/23"], "", 0,
+         "10.10.14.5/23\t10.10.14.0/23\t255.255.254.0\t10.10.14.1\t10.10.15.254\t10.10.15.255\t510\tprivate"),
+        (["10.0.0.0", "255.255.254.0"], "", 0, "\t10.0.0.0/23\t"),
+        (["10.0.0.5", "0.0.1.255"], "", 0, "\t10.0.0.0/23\t"),
+        (["10.0.0.5", "/23"], "", 0, "\t10.0.0.0/23\t"),
+        (["10.0.0.0/31"], "", 0, "\t10.0.0.0\t10.0.0.1\t\t2\t"),
+        (["0x7f.1"], "", 0, "0x7f.1\t127.0.0.1\t2130706433\t0x7f000001\t1.0.0.127.in-addr.arpa\tloopback"),
+        (["10.0.0.010"], "", 0, "\t10.0.0.8\t"),
+        (["169.254.169.254"], "", 0, "cloud metadata"),
+        (["::ffff:10.0.0.1"], "", 0, "IPv4-mapped"),
+        (["2001:db8::1/64"], "", 0, "\t2001:db8::/64\t\t2001:db8::\t2001:db8::ffff:ffff:ffff:ffff\t\t18446744073709551616\tdocumentation"),
+        (["10.0.0.0/24", "/26"], "", 0, "10.0.0.0/26\n10.0.0.64/26\n10.0.0.128/26\n10.0.0.192/26\n"),
+        (["10.0.0.0/24", "/20"], "", 2, ""),
+        (["::/0", "/128"], "", 2, ""),
+        (["10.0.0.1-50"], "", 0, "10.0.0.1/32\n10.0.0.2/31\n10.0.0.4/30\n10.0.0.8/29\n"
+                                 "10.0.0.16/28\n10.0.0.32/28\n10.0.0.48/31\n10.0.0.50/32\n"),
+        (["10.0.0.9-10.0.0.1"], "", 2, ""),
+        (["-m", "10.0.0.0/25", "10.0.0.128/25", "10.0.1.0/24", "2001:db8::/33", "2001:db8:8000::/33"],
+         "", 0, "10.0.0.0/23\n2001:db8::/32\n"),
+        (["-m"], "10.0.0.1\n10.0.0.0/31, 10.0.0.2-3\n", 0, "10.0.0.0/30\n"),
+        (["-l", "10.0.0.0/30"], "", 0, "10.0.0.1\n10.0.0.2\n"),
+        (["-l", "10.0.0.0/31", "10.0.0.1", "10.0.0.2-3"], "", 0, "10.0.0.0\n10.0.0.1\n10.0.0.2\n10.0.0.3\n"),
+        (["-l", "10.0.0.0/8"], "", 2, ""),
+        (["10.0.0.5", "in", "10.0.0.0/24"], "", 0, "10.0.0.5\n"),
+        (["8.8.8.8", "in", "10.0.0.0/24"], "", 1, ""),
+        (["10.0.0.0/23", "in", "10.0.0.0/24"], "", 1, ""),
+        (["10.0.0.0/23", "in", "10.0.0.0/24", "10.0.1.0/24"], "", 0, "10.0.0.0/23\n"),
+        (["10.0.0.5", "in", "010.0.0.0/24"], "", 2, ""),
+        (["in", scopefile], "https://10.0.0.5:8443/#x\n8.8.8.8\nHost: 10.0.0.9 () Status: Up\n"
+                            "example.com\n10.0.1.7:22\n[2001:db8::5]:443\n10.0.0.0/23\n", 0,
+         "https://10.0.0.5:8443/#x\n10.0.1.7:22\n[2001:db8::5]:443\n"),
+        (["\x1b[31mhi"], "", 2, ""),
+    ]
+    env = dict(os.environ, NO_COLOR="1")
+    fails = 0
+    try:
+        for args, stdin, code, want in cases:
+            r = subprocess.run([sys.executable, os.path.abspath(__file__)] + args, input=stdin,
+                               capture_output=True, text=True, env=env)
+            ok = r.returncode == code and (r.stdout == want if want.endswith("\n") else want in r.stdout)
+            ok = ok and "\x1b" not in r.stdout + r.stderr
+            if not ok:
+                print(f"FAIL {safe(' '.join(args))}: exit {r.returncode} (want {code})\n"
+                      f"     out {r.stdout[:200]!r}\n     err {r.stderr[:200]!r}")
+                fails += 1
+    finally:
+        os.unlink(scopefile)
+    print(f"{len(cases)} cases, {fails} failures")
+    return 1 if fails else 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if args[:1] == ["--selftest"]:
+        return selftest()
+    if "in" in args:
+        return scope_check(args)
+    if args[:1] in (["-m"], ["--merge"]):
+        return merge(args[1:])
+    if args[:1] in (["-l"], ["--list"]):
+        return list_hosts(args[1:])
+    for a in args:
+        if a.startswith("-") and a != "-":
+            die(f"unknown option {safe(a)} (try --help)")
+    if len(args) == 2 and re.fullmatch(r"/\d{1,3}", args[1]):
+        if "/" in args[0]:
+            return split(args[0], int(args[1][1:]))
+        args = [args[0] + args[1]]
+    elif len(args) == 2 and "/" not in args[0] and parse_addr(args[0]) and is_mask(args[1]):
+        args = [f"{args[0]}/{args[1]}"]
+    items = gather(args)
+    if items is None:
+        print(__doc__.strip())
+        return 0
+    return info(items)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:  # whatnet -l ... | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
