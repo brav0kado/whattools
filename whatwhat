@@ -200,13 +200,25 @@ def selftest():
         if b"whatbar\tdiffers" in r.stdout or b"\tinstalled\t" in r.stdout:
             fails += 1
             print(f"FAIL empty PATH entry searched: {r.stdout!r}")
-    print(f"{len(cases) + 1} cases, {fails} failures")
+    # Reader already gone (whatwhat ... | head): exit 0, no traceback.
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__)] + [],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    if p.wait() != 0 or b"Traceback" in err:
+        print(f"FAIL closed stdout: exit {p.returncode}, err {err[-200:]!r}")
+        fails += 1
+    print(f"{len(cases) + 2} cases, {fails} failures")
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1:]))
+        try:
+            sys.exit(main(sys.argv[1:]))
+        finally:
+            sys.stdout.flush()  # a closed pipe must surface here, not at interpreter exit
     except BrokenPipeError:  # whatwhat | head
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         sys.exit(0)

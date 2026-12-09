@@ -419,13 +419,25 @@ def selftest():
             print(f"FAIL tty view: exit {r.returncode}, out {text[:200]!r}"); fails += 1
     except ImportError:  # no pty module (Windows): skip
         n -= 1
-    print(f"{n} cases + data checks, {fails} failures")
+    # Reader already gone (whatnum ... | head): exit 0, no traceback.
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__)] + ["za"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    if p.wait() != 0 or b"Traceback" in err:
+        print(f"FAIL closed stdout: exit {p.returncode}, err {err[-200:]!r}")
+        fails += 1
+    print(f"{n + 1} cases + data checks, {fails} failures")
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        try:
+            sys.exit(main())
+        finally:
+            sys.stdout.flush()  # a closed pipe must surface here, not at interpreter exit
     except BrokenPipeError:  # whatnum | head
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         sys.exit(0)

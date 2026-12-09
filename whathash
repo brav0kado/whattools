@@ -118,9 +118,9 @@ T = [
     h(7900, "Drupal7", "drupal7", rf"\$S\${B64C}{{52}}"),
     h(10000, "Django PBKDF2-SHA256", "django", rf"pbkdf2_sha256\$\d+\$[^$]+\${B64}{{43}}="),
     h(124, "Django SHA1", None, rf"sha1\$[^$]*\${HEX}{{40}}"),
-    h(20300, "passlib pbkdf2-sha256", "pbkdf2-hmac-sha256", rf"\$pbkdf2-sha256\$\d+\$.+"),
-    h(20200, "passlib pbkdf2-sha512", "pbkdf2-hmac-sha512", rf"\$pbkdf2-sha512\$\d+\$.+"),
-    h(20400, "passlib pbkdf2-sha1", "pbkdf2-hmac-sha1", rf"\$pbkdf2\$\d+\$.+"),
+    h(20300, "passlib pbkdf2-sha256", "pbkdf2-hmac-sha256", r"\$pbkdf2-sha256\$\d+\$.+"),
+    h(20200, "passlib pbkdf2-sha512", "pbkdf2-hmac-sha512", r"\$pbkdf2-sha512\$\d+\$.+"),
+    h(20400, "passlib pbkdf2-sha1", "pbkdf2-hmac-sha1", r"\$pbkdf2\$\d+\$.+"),
     h(34000, "Argon2", "argon2", rf"\$argon2(id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\${B64}+\${B64}+",
       "Very slow by design; use a small, targeted wordlist."),
     h(8900, "scrypt", None, r"SCRYPT:\d+:\d+:\d+:[^:]+:[^:]+"),
@@ -742,7 +742,16 @@ def selftest():
     untested = [e for e in T if not any(e.rx.fullmatch(s) for s in shapes)]
     for e in untested:
         print(f"note: no sample for the shape of {e.name} ({e.hc8})")
-    print(f"{len(T)} entries, {len(by_mode)} modes, {len(cases)} cases, {fails} failures")
+    # Reader already gone (whathash ... | head): exit 0, no traceback.
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__)] + ["5f4dcc3b5aa765d61d8327deb882cf99"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    if p.wait() != 0 or b"Traceback" in err:
+        print(f"FAIL closed stdout: exit {p.returncode}, err {err[-200:]!r}")
+        fails += 1
+    print(f"{len(T)} entries, {len(by_mode)} modes, {len(cases) + 1} cases, {fails} failures")
     sys.exit(1 if fails else 0)
 
 
@@ -823,4 +832,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        try:
+            sys.exit(main())
+        finally:
+            sys.stdout.flush()  # a closed pipe must surface here, not at interpreter exit
+    except BrokenPipeError:  # whathash dump.txt | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
