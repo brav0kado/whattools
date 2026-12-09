@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# whatport — quick port/service lookup with pentest-oriented notes
+# whatport - quick port/service lookup with pentest-oriented notes
 # Usage:
 #   whatport 445            exact port
 #   whatport smb            search name/description (case-insensitive, regex ok)
@@ -70,7 +70,7 @@ cat <<'EOF'
 502|tcp|modbus|Modbus/TCP (ICS); no auth
 512|tcp|rexec|BSD rexec; cleartext
 513|tcp|rlogin|BSD rlogin; .rhosts trust abuse
-514|tcp|rsh|BSD rsh (tcp) — udp/514 is syslog
+514|tcp|rsh|BSD rsh (tcp); udp/514 is syslog
 514|udp|syslog|Syslog; log injection/spoofing, SIEM ingestion
 515|tcp|lpd|Line Printer Daemon; PRET
 520|udp|rip|RIP routing; route injection
