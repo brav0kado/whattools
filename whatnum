@@ -181,12 +181,15 @@ def show(c, only=None):
     print()
 
 
-def emit_hcmask(countries):
+def emit_hcmask(results):
+    """results: (country, only) pairs as returned by lookup(); only=None means all variants."""
     seen = []
-    for c in countries:
+    for c, only in results:
         for p in c.patterns:
             toks = parse(p)
-            for _, prefix in variants(c):
+            for label, prefix in variants(c):
+                if only and (label, p) not in only:
+                    continue
                 mask, sets, _, _ = build(prefix, toks)
                 line = hcmask_line(mask, sets)
                 if line not in seen:
@@ -196,7 +199,7 @@ def emit_hcmask(countries):
 
 def list_all():
     if not TTY:
-        return emit_hcmask(C)
+        return emit_hcmask([(c, None) for c in C])
     print(col(f"{'ISO':<4}{'CC':<6}{'Country':<22}{'Primary national mask':<44}Keyspace", "1"))
     for c in sorted(C, key=lambda c: c.name):
         prefix = c.trunk or ""
@@ -252,7 +255,7 @@ def main():
     if not res:
         sys.exit(f"whatnum: no match for '{args[0]}' (run without args to list)")
     if not TTY:
-        return emit_hcmask([c for c, _ in res])
+        return emit_hcmask(res)
     for c, only in res:
         show(c, only)
     print(col("hashcat -a 3 -m 22000 cap.hc22000 <flags> '<mask>'", "2"))
