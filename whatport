@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# whatport — quick port/service lookup with pentest-oriented notes
+# Usage:
+#   whatport 445            exact port
+#   whatport smb            search name/description (case-insensitive, regex ok)
+#   whatport 8000-8100      port range
+#   whatport -a             list everything
+#   whatport -s <term>      skip curated list, query /etc/services + nmap-services only
+# Falls back to /etc/services and nmap-services when the curated list has no hit.
+
+set -o pipefail
+
+if [[ -t 1 ]]; then
+  C_PORT=$'\e[1;32m'; C_PROTO=$'\e[36m'; C_NAME=$'\e[1;37m'; C_DIM=$'\e[2m'; C_RST=$'\e[0m'
+else
+  C_PORT=; C_PROTO=; C_NAME=; C_DIM=; C_RST=
+fi
+
+NMAP_SERVICES=/usr/share/nmap/nmap-services
+
+data() {
+cat <<'EOF'
+7|tcp/udp|echo|Echo service; legacy, amplification/fingerprinting
+9|tcp/udp|discard|Discard; WoL often uses udp/9
+13|tcp|daytime|Daytime; legacy info leak
+17|tcp/udp|qotd|Quote of the Day; UDP amplification
+19|tcp/udp|chargen|Character generator; UDP amplification
+20|tcp|ftp-data|FTP active-mode data channel
+21|tcp|ftp|FTP control; check anonymous login, cleartext creds, vsftpd 2.3.4 backdoor
+22|tcp|ssh|SSH/SCP/SFTP; enum algos (ssh-audit), user enum on old OpenSSH, key reuse
+23|tcp|telnet|Telnet; cleartext, IoT default creds
+25|tcp|smtp|SMTP; VRFY/EXPN/RCPT user enum, open relay, STARTTLS
+37|tcp/udp|time|Time protocol (RFC 868)
+42|tcp|wins/nameserver|WINS replication / host name server
+43|tcp|whois|WHOIS
+49|tcp/udp|tacacs|TACACS(+) AAA for network devices
+53|tcp/udp|dns|DNS; AXFR zone transfer (tcp), recursion, amplification
+67|udp|dhcp-server|DHCP/BOOTP server; rogue DHCP, starvation
+68|udp|dhcp-client|DHCP/BOOTP client
+69|udp|tftp|TFTP; no auth, grab device configs/firmware, PXE
+79|tcp|finger|Finger; user enumeration
+80|tcp|http|HTTP; web app attack surface
+81|tcp|http-alt|Alternate HTTP (often admin panels, cameras)
+88|tcp/udp|kerberos|Kerberos KDC → DC indicator; AS-REP roast, kerbrute user enum, Kerberoast
+102|tcp|s7/iso-tsap|Siemens S7 / ISO-TSAP (ICS/SCADA)
+110|tcp|pop3|POP3; cleartext auth
+111|tcp/udp|rpcbind|ONC RPC portmapper; rpcinfo → NFS/mountd/NIS discovery
+113|tcp|ident|Ident; username leak of service owners
+119|tcp|nntp|Usenet NNTP
+123|udp|ntp|NTP; monlist amplification, Kerberos clock skew fix (ntpdate DC)
+135|tcp|msrpc|MS RPC endpoint mapper; rpcdump, impacket, DCOM/WMI start here
+137|udp|netbios-ns|NetBIOS name service; nbtscan, NBNS poisoning (Responder)
+138|udp|netbios-dgm|NetBIOS datagram / browser service
+139|tcp|netbios-ssn|SMB over NetBIOS; null sessions, enum4linux
+143|tcp|imap|IMAP; cleartext auth
+161|udp|snmp|SNMP; default communities (public/private), snmpwalk → users, procs, configs
+162|udp|snmptrap|SNMP traps
+177|udp|xdmcp|X Display Manager Control; remote X sessions
+179|tcp|bgp|BGP routing
+194|tcp|irc|IRC (classic)
+199|tcp|smux|SNMP multiplexer
+264|tcp|checkpoint-topo|Check Point FW topology; leaks hostname/internal info
+389|tcp/udp|ldap|LDAP; anonymous bind, ldapsearch/ldapdomaindump, AD enum
+427|tcp/udp|svrloc|SLP; VMware ESXi (OpenSLP RCE CVE-2021-21974)
+443|tcp|https|HTTPS; also QUIC/HTTP3 on udp/443, VPN gateways
+445|tcp|microsoft-ds|SMB direct; shares, relay (signing off), MS17-010, PrintNightmare, PetitPotam
+464|tcp/udp|kpasswd|Kerberos password change → DC indicator
+465|tcp|smtps|SMTP over implicit TLS / submission
+500|udp|isakmp|IKE (IPsec VPN); ike-scan, aggressive mode PSK hash capture
+502|tcp|modbus|Modbus/TCP (ICS); no auth
+512|tcp|rexec|BSD rexec; cleartext
+513|tcp|rlogin|BSD rlogin; .rhosts trust abuse
+514|tcp|rsh|BSD rsh (tcp) — udp/514 is syslog
+514|udp|syslog|Syslog; log injection/spoofing, SIEM ingestion
+515|tcp|lpd|Line Printer Daemon; PRET
+520|udp|rip|RIP routing; route injection
+523|tcp/udp|ibm-db2|IBM DB2 discovery
+548|tcp|afp|Apple Filing Protocol
+554|tcp/udp|rtsp|RTSP; IP cameras, default creds, unauth streams
+587|tcp|submission|SMTP submission (STARTTLS); auth brute force target
+593|tcp|http-rpc-epmap|RPC over HTTP endpoint mapper (Exchange/DCs)
+623|udp|ipmi|IPMI/BMC; RAKP hash disclosure, cipher 0 auth bypass
+631|tcp/udp|ipp|IPP/CUPS; cups-browsed RCE (2024 chain on udp/631)
+636|tcp|ldaps|LDAP over TLS; needed for some AD writes (e.g. password set)
+646|tcp/udp|ldp|MPLS Label Distribution Protocol
+873|tcp|rsync|rsync; anonymous modules → file read/write
+902|tcp|vmware-auth|VMware ESXi/Workstation auth daemon
+989|tcp|ftps-data|FTP over TLS data
+990|tcp|ftps|FTP over implicit TLS
+993|tcp|imaps|IMAP over TLS
+995|tcp|pop3s|POP3 over TLS
+1080|tcp|socks|SOCKS proxy; open proxy → pivot
+1099|tcp|java-rmi|Java RMI registry; deserialization (ysoserial, rmg)
+1194|udp|openvpn|OpenVPN default
+1241|tcp|nessus|Nessus (legacy)
+1311|tcp|dell-openmanage|Dell OpenManage Server Admin
+1337|tcp|leet|Common CTF/backdoor/dev port
+1433|tcp|mssql|MS SQL Server; xp_cmdshell, linked servers, NTLM coercion via xp_dirtree
+1434|udp|mssql-browser|SQL Server Browser; instance/port discovery
+1521|tcp|oracle-tns|Oracle TNS listener; SID enum (odat)
+1604|udp|citrix-ica|Citrix ICA browser (legacy)
+1701|udp|l2tp|L2TP VPN
+1723|tcp|pptp|PPTP VPN; MS-CHAPv2 crackable
+1883|tcp|mqtt|MQTT (IoT); often no auth → subscribe to '#'
+1900|udp|ssdp/upnp|SSDP/UPnP discovery; amplification, IGD port-forward abuse
+2049|tcp/udp|nfs|NFS; showmount -e, no_root_squash privesc
+2082|tcp|cpanel|cPanel HTTP
+2083|tcp|cpanel-ssl|cPanel HTTPS
+2086|tcp|whm|WHM HTTP
+2087|tcp|whm-ssl|WHM HTTPS
+2181|tcp|zookeeper|ZooKeeper; unauth 'envi'/'dump' four-letter cmds
+2222|tcp|ssh-alt|Alternate SSH (also DirectAdmin, Docker-in-Docker setups)
+2375|tcp|docker|Docker API UNENCRYPTED; unauth = root on host
+2376|tcp|docker-tls|Docker API over TLS
+2379|tcp|etcd-client|etcd client API (k8s secrets store!)
+2380|tcp|etcd-peer|etcd peer communication
+2483|tcp|oracle-db|Oracle DB (TCP)
+2484|tcp|oracle-db-ssl|Oracle DB (TLS)
+3000|tcp|dev-http|Node/React dev servers, Grafana default, Gitea
+3128|tcp|squid|Squid proxy; open proxy → internal access
+3260|tcp|iscsi|iSCSI target; unauth LUN mount
+3268|tcp|globalcatalog|AD Global Catalog (LDAP) → DC indicator
+3269|tcp|globalcatalog-ssl|AD Global Catalog over TLS
+3306|tcp|mysql|MySQL/MariaDB; weak root creds, UDF privesc, LOAD_FILE
+3389|tcp/udp|rdp|RDP; BlueKeep (old), NLA check, cred spray, session hijack
+3478|udp|stun/turn|STUN/TURN (WebRTC); TURN relay abuse → internal SSRF
+3632|tcp|distccd|distcc; unauth RCE (CVE-2004-2687)
+3690|tcp|svn|Subversion svnserve
+4369|tcp|epmd|Erlang port mapper (RabbitMQ/CouchDB); erlang cookie RCE
+4443|tcp|https-alt|Alternate HTTPS
+4444|tcp|metasploit|Default Metasploit listener / reverse shells
+4505|tcp|salt-pub|SaltStack publisher (CVE-2020-11651)
+4506|tcp|salt-ret|SaltStack request server
+4786|tcp|cisco-smart-install|Cisco Smart Install; unauth config pull/push
+4848|tcp|glassfish|GlassFish admin console
+5000|tcp|dev-http/upnp|Flask dev, Docker registry, Synology DSM, macOS AirPlay
+5001|tcp|synology-https|Synology DSM HTTPS, iperf
+5060|tcp/udp|sip|SIP (VoIP); svmap/svwar extension enum
+5061|tcp|sips|SIP over TLS
+5353|udp|mdns|Multicast DNS / Bonjour; mDNS poisoning
+5355|udp|llmnr|LLMNR; Responder poisoning → NetNTLM hashes
+5432|tcp|postgresql|PostgreSQL; COPY FROM PROGRAM RCE as superuser
+5555|tcp|adb|Android Debug Bridge; unauth shell
+5601|tcp|kibana|Kibana
+5672|tcp|amqp|RabbitMQ AMQP; guest/guest
+5800|tcp|vnc-http|VNC over HTTP (Java viewer)
+5900|tcp|vnc|VNC (display :0 = 5900+N); no-auth / weak password
+5938|tcp|teamviewer|TeamViewer
+5984|tcp|couchdb|CouchDB; /_utils, admin party, CVE-2017-12635
+5985|tcp|winrm-http|WinRM HTTP; evil-winrm with creds/hash
+5986|tcp|winrm-https|WinRM HTTPS
+6000|tcp|x11|X11 (display :0); xhost + → keylog/screenshot
+6379|tcp|redis|Redis; no auth → write SSH key/cron/webshell, module RCE
+6443|tcp|k8s-api|Kubernetes API server; anonymous auth check
+6660-6669|tcp|irc|IRC; botnet C2 history
+6697|tcp|ircs|IRC over TLS
+7001|tcp|weblogic|Oracle WebLogic; T3/IIOP deserialization
+7077|tcp|spark|Apache Spark master; unauth job submit RCE
+7474|tcp|neo4j|Neo4j browser/HTTP
+7680|tcp|wudo|Windows Update Delivery Optimization
+8000|tcp|http-alt|Dev servers (Django, python -m http.server), Splunk
+8008|tcp|http-alt|Alt HTTP; Chromecast
+8009|tcp|ajp13|Apache JServ (Tomcat); Ghostcat CVE-2020-1938 file read
+8080|tcp|http-proxy|Tomcat, Jenkins, proxies; /manager/html default creds
+8081|tcp|http-alt|Alt HTTP; Nexus, McAfee ePO
+8086|tcp|influxdb|InfluxDB HTTP API
+8088|tcp|hadoop-yarn|YARN ResourceManager; unauth app submit RCE
+8089|tcp|splunkd|Splunk management API; deploy app → RCE with creds
+8161|tcp|activemq-web|ActiveMQ web console; admin/admin
+8200|tcp|vault|HashiCorp Vault
+8291|tcp|winbox|MikroTik Winbox; CVE-2018-14847 cred dump
+8333|tcp|bitcoin|Bitcoin P2P
+8443|tcp|https-alt|Alt HTTPS; management UIs (UniFi, Plesk, ESXi)
+8500|tcp|consul|Consul HTTP API; script checks → RCE
+8834|tcp|nessus|Nessus web UI
+8880|tcp|http-alt|Alt HTTP; Plesk, IBM WebSphere admin
+8888|tcp|http-alt|Jupyter Notebook (token-less = RCE), alt HTTP
+9000|tcp|php-fpm/sonarqube|PHP-FPM FastCGI (unauth RCE if exposed), SonarQube, Portainer
+9001|tcp|tor-orport|Tor ORPort, Supervisor web UI
+9042|tcp|cassandra|Cassandra CQL
+9050|tcp|tor-socks|Tor SOCKS proxy (proxychains default)
+9051|tcp|tor-control|Tor control port
+9090|tcp|prometheus/cockpit|Prometheus, Cockpit, Openfire admin
+9100|tcp|jetdirect/node-exporter|Raw printing (PJL/PRET); Prometheus node_exporter
+9200|tcp|elasticsearch|Elasticsearch REST; unauth → /_cat/indices data dump
+9300|tcp|elasticsearch-node|Elasticsearch transport
+9389|tcp|adws|AD Web Services → DC indicator (PowerShell AD module, SoaPy)
+9418|tcp|git|Git daemon protocol
+9443|tcp|https-alt|Portainer HTTPS, vSphere
+9999|tcp|misc-admin|Common admin/debug port; Java debug, Urchin
+10000|tcp|webmin|Webmin; CVE-2019-15107 backdoor
+10250|tcp|kubelet|Kubelet API; unauth → exec in pods
+10255|tcp|kubelet-ro|Kubelet read-only API (pod/env info leak)
+11211|tcp/udp|memcached|Memcached; no auth, UDP amplification, cache dump
+15672|tcp|rabbitmq-mgmt|RabbitMQ management UI; guest/guest
+16992|tcp|intel-amt|Intel AMT HTTP; CVE-2017-5689 auth bypass
+16993|tcp|intel-amt-tls|Intel AMT HTTPS
+20000|tcp|dnp3/usermin|DNP3 (ICS) / Usermin
+25565|tcp|minecraft|Minecraft Java server
+27017|tcp|mongodb|MongoDB; no auth → full DB read
+27018|tcp|mongodb-shard|MongoDB shard
+28017|tcp|mongodb-http|MongoDB legacy HTTP status
+31337|tcp|elite|Classic backdoor (Back Orifice), CTF
+44818|tcp/udp|ethernet-ip|EtherNet/IP (ICS, Rockwell)
+47808|udp|bacnet|BACnet (building automation)
+49152-65535|tcp/udp|ephemeral|IANA dynamic/ephemeral range; Windows dynamic RPC lives here
+50000|tcp|sap/jenkins-agent|SAP Management Console, Jenkins agent, DB2
+50070|tcp|hdfs-namenode|Hadoop HDFS NameNode web UI
+51820|udp|wireguard|WireGuard default
+EOF
+}
+
+print_row() { # port proto name desc
+  printf '%s%-11s%s %s%-8s%s %s%-22s%s %s\n' \
+    "$C_PORT" "$1" "$C_RST" "$C_PROTO" "$2" "$C_RST" "$C_NAME" "$3" "$C_RST" "$4"
+  return 0
+}
+
+# Does curated port field (single or range "a-b") contain $1?
+port_in() {
+  local field=$1 p=$2
+  if [[ $field == *-* ]]; then
+    (( p >= ${field%-*} && p <= ${field#*-} ))
+  else
+    (( p == field ))
+  fi
+}
+
+curated_port() {   # $1 lo, $2 hi
+  local lo=$1 hi=$2 found=1 port proto name desc
+  while IFS='|' read -r port proto name desc; do
+    local a=${port%-*} b=${port#*-}
+    if (( a <= hi && b >= lo )); then
+      print_row "$port" "$proto" "$name" "$desc"; found=0
+    fi
+  done < <(data)
+  return $found
+}
+
+curated_search() {
+  local term=$1 found=1 port proto name desc
+  while IFS='|' read -r port proto name desc; do
+    if [[ "${name,,} ${desc,,}" =~ ${term,,} ]]; then
+      print_row "$port" "$proto" "$name" "$desc"; found=0
+    fi
+  done < <(data)
+  return $found
+}
+
+# System fallback: /etc/services (+ nmap-services with open-frequency)
+system_lookup() {
+  local q=$1 lo=$2 hi=$3 out=""
+  echo "${C_DIM}-- system databases --${C_RST}"
+  if [[ -n $lo ]]; then
+    out=$(awk -v lo="$lo" -v hi="$hi" '
+      !/^#/ && NF>=2 { split($2,a,"/"); if (a[1]+0>=lo && a[1]+0<=hi) {
+        c=""; for(i=3;i<=NF;i++) c=c" "$i; printf "%-11s %-8s %-22s /etc/services%s\n", a[1], a[2], $1, c } }' /etc/services 2>/dev/null)
+    [[ -r $NMAP_SERVICES ]] && out+=$'\n'$(awk -v lo="$lo" -v hi="$hi" '
+      !/^#/ && NF>=3 { split($2,a,"/"); if (a[1]+0>=lo && a[1]+0<=hi)
+        printf "%-11s %-8s %-22s nmap (open-freq %s)\n", a[1], a[2], $1, $3 }' "$NMAP_SERVICES")
+  else
+    out=$(grep -iE -- "$q" /etc/services 2>/dev/null | grep -v '^#' | awk '{split($2,a,"/"); printf "%-11s %-8s %-22s /etc/services\n", a[1], a[2], $1}')
+    [[ -r $NMAP_SERVICES ]] && out+=$'\n'$(awk -v q="${q,,}" '!/^#/ && tolower($1) ~ q {
+        split($2,a,"/"); printf "%-11s %-8s %-22s nmap (open-freq %s)\n", a[1], a[2], $1, $3 }' "$NMAP_SERVICES" | head -50)
+  fi
+  out=$(sed '/^$/d' <<<"$out" | sort -n -u)
+  if [[ -n $out ]]; then echo "$out"; return 0; fi
+  echo "no match"; return 1
+}
+
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local sys_only=0
+  case $1 in
+    -h|--help|"") usage; exit 0 ;;
+    -a|--all) while IFS='|' read -r p pr n d; do print_row "$p" "$pr" "$n" "$d"; done < <(data); exit 0 ;;
+    -s|--system) sys_only=1; shift ;;
+  esac
+
+  local q=$*
+  if [[ $q =~ ^[0-9]+$ ]]; then
+    (( sys_only )) && { system_lookup "$q" "$q" "$q"; exit; }
+    curated_port "$q" "$q" || system_lookup "$q" "$q" "$q"
+  elif [[ $q =~ ^([0-9]+)-([0-9]+)$ ]]; then
+    local lo=${BASH_REMATCH[1]} hi=${BASH_REMATCH[2]}
+    (( sys_only )) && { system_lookup "$q" "$lo" "$hi"; exit; }
+    curated_port "$lo" "$hi" || system_lookup "$q" "$lo" "$hi"
+  else
+    (( sys_only )) && { system_lookup "$q"; exit; }
+    curated_search "$q" || system_lookup "$q"
+  fi
+}
+
+main "$@"
