@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""
+whatkit - security tools by category: names and what each one is for.
+
+  whatkit                       the categories, with how many tools each
+  whatkit web                   every tool in a category
+  whatkit ad kerberos           a category, narrowed to entries with every word
+  whatkit ffuf                  one tool by name (also nxc, msfconsole, zap ...)
+  whatkit nmap masscan naabu    several by name
+  whatkit subdomain passive     search every name and description (all words must appear)
+  whatkit all                   the whole list
+  whatkit --selftest            run the built-in checks
+
+Categories: recon, scan, web, exploit, ad, privesc, crack, wireless, net, post,
+mobile, reverse. Aliases: osint (recon), wifi (wireless), sniff (net), priv (privesc),
+re and rev (reverse). Entries marked whattools are tools from this repo.
+
+Descriptions say what a tool is for, plus the gotcha worth knowing (a renamed binary,
+an unmaintained project and its successor). They are a pointer, not a manual: run the
+tool's own --help for usage.
+
+Piped output is TSV: name, categories (comma separated), description; the category
+index is category, count, description. NO_COLOR is honoured.
+Exit status: 0 found, 1 no match, 2 bad input.
+"""
+import os
+import shutil
+import sys
+import textwrap
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+
+CATEGORIES = [
+    ("recon", "Passive recon and OSINT: subdomains, DNS, archived URLs, certificates, leaked secrets"),
+    ("scan", "Host discovery, port and service scanning, service enumeration, vulnerability scanners"),
+    ("web", "Web app testing: proxies, content discovery, fuzzing, injection, APIs, CMS"),
+    ("exploit", "Exploit frameworks, exploit search, payload generation, phishing simulation"),
+    ("ad", "Active Directory and Windows networks: enumeration, Kerberos, relaying, AD CS"),
+    ("privesc", "Local privilege escalation enumeration and techniques, Linux and Windows"),
+    ("crack", "Offline hash cracking, online login brute force, wordlists"),
+    ("wireless", "Wi-Fi capture, cracking and rogue access points"),
+    ("net", "Packet capture and on-the-wire man-in-the-middle"),
+    ("post", "Post-exploitation: pivoting, tunnels, C2, credential dumping"),
+    ("mobile", "Android and iOS app testing"),
+    ("reverse", "Reversing, debugging and binary exploitation"),
+]
+CAT_NAMES = [c for c, _ in CATEGORIES]
+CAT_ALIASES = {"osint": "recon", "wifi": "wireless", "sniff": "net", "priv": "privesc",
+               "re": "reverse", "rev": "reverse"}
+
+# (name, categories, description). Descriptions in our own words; ASCII only.
+TOOLS = [
+    # ---- recon ----
+    ("subfinder", "recon", "Passive subdomain enumeration from dozens of sources (ProjectDiscovery). "
+     "API keys in its provider-config.yaml raise coverage a lot."),
+    ("amass", "recon", "OWASP subdomain enumeration and attack surface mapping, passive and active "
+     "(brute force, permutations). Slower than subfinder, deeper in active mode."),
+    ("assetfinder", "recon", "Quick passive subdomain finder from a handful of sources (tomnomnom)."),
+    ("findomain", "recon", "Fast passive subdomain enumerator written in Rust."),
+    ("dnsx", "recon,scan", "Bulk DNS toolkit (ProjectDiscovery): resolve lists, query any record type, "
+     "filter wildcard answers."),
+    ("massdns", "recon", "High-throughput stub resolver for millions of lookups. Only as good as its "
+     "resolver list."),
+    ("puredns", "recon", "Subdomain brute force and resolution on top of massdns, with wildcard and "
+     "poisoned-resolver filtering."),
+    ("shuffledns", "recon", "massdns wrapper (ProjectDiscovery) for brute force and resolution with "
+     "wildcard handling."),
+    ("dnsgen", "recon", "Generates permutations of known subdomains to feed a resolver."),
+    ("alterx", "recon", "Pattern-based subdomain permutation generator (ProjectDiscovery)."),
+    ("dnsrecon", "recon,scan", "DNS enumeration: standard records, zone transfer attempts, SRV brute "
+     "force, reverse lookups over a range."),
+    ("dig", "recon", "DNS lookup client from BIND: any record type, a chosen resolver, AXFR, +trace."),
+    ("whois", "recon", "Registration data for a domain or IP block: registrar, dates, contacts, netblock owner."),
+    ("asnmap", "recon", "Maps an organisation, ASN or IP to its announced ranges (ProjectDiscovery)."),
+    ("tlsx", "recon,scan", "Bulk TLS grabber (ProjectDiscovery): certificate SANs and CNs reveal more hostnames."),
+    ("uncover", "recon", "One CLI over Shodan, Censys, FOFA and other search engines for exposed hosts "
+     "(ProjectDiscovery). Needs their API keys."),
+    ("shodan", "recon", "CLI for the Shodan search engine: host lookups, banner search, counts. Needs an API key."),
+    ("censys", "recon", "CLI for Censys host and certificate search. Needs API credentials."),
+    ("theHarvester", "recon", "Emails, names, subdomains and IPs for a domain from public sources."),
+    ("recon-ng", "recon", "Modular OSINT framework with a workspace database and a Metasploit-style console."),
+    ("spiderfoot", "recon", "Automated OSINT across 200+ modules, from a web UI or the CLI."),
+    ("sherlock", "recon", "Finds which of hundreds of social sites have a given username."),
+    ("exiftool", "recon", "Reads and writes metadata in images, PDFs and office files: authors, "
+     "software versions, GPS positions."),
+    ("metagoofil", "recon", "Finds and downloads a domain's public documents for metadata extraction."),
+    ("waybackurls", "recon,web", "Every URL the Wayback Machine has for a domain (tomnomnom)."),
+    ("gau", "recon,web", "getallurls: known URLs from the Wayback Machine, Common Crawl, AlienVault OTX "
+     "and URLScan."),
+    ("katana", "recon,web", "Web crawler (ProjectDiscovery) with headless browsing and JavaScript endpoint parsing."),
+    ("httpx", "recon,scan,web", "HTTP prober (ProjectDiscovery): which hosts serve web, with status, title, "
+     "tech and TLS. Kali ships it as httpx-toolkit; the Python httpx library can install a different "
+     "httpx binary, so check which one runs."),
+    ("gowitness", "recon,web", "Screenshots web pages with headless Chrome and keeps a browsable report."),
+    ("trufflehog", "recon", "Finds secrets in git history, filesystems, buckets and more, and verifies "
+     "many of them against the live API."),
+    ("gitleaks", "recon", "Scans git history and files for secrets with regex rules; fast, good in CI."),
+    ("cloud_enum", "recon", "Guesses public storage and services in AWS, Azure and GCP from keywords."),
+    ("adidnsdump", "recon,ad", "Dumps AD-integrated DNS zones with any domain user, including records "
+     "normal zone listing hides."),
+    ("anew", "recon,web", "Appends only new lines to a file and prints them: diff one recon run against the last."),
+    ("unfurl", "recon,web", "Pulls parts out of URL lists: domains, paths, keys, values (tomnomnom)."),
+    ("proxychains4", "recon,post", "Forces a program's TCP connections through SOCKS or HTTP proxies, "
+     "such as Tor or a pivot. TCP only: no ICMP and no raw SYN scans."),
+    ("whatnet", "recon,scan", "whattools: subnet calculator, range to CIDR, merges, host lists and "
+     "scope checks."),
+
+    # ---- scan ----
+    ("nmap", "scan,recon", "Port scanner with service and version detection, OS fingerprinting and "
+     "the NSE script engine."),
+    ("masscan", "scan", "Asynchronous port scanner for very large ranges at high packet rates; do "
+     "service detection with nmap afterwards."),
+    ("rustscan", "scan", "Fast port discovery that hands the open ports to nmap."),
+    ("naabu", "scan", "SYN or connect port scanner (ProjectDiscovery) built to pipe into httpx and nmap."),
+    ("nuclei", "scan,web", "Template-based scanner (ProjectDiscovery): thousands of community templates "
+     "for CVEs, misconfigurations and exposures."),
+    ("nikto", "scan,web", "Classic web server scanner: dangerous files, outdated servers, misconfigurations. Noisy."),
+    ("openvas", "scan", "Greenbone's open-source network vulnerability scanner (packaged as gvm) with "
+     "a daily test feed."),
+    ("nessus", "scan", "Tenable's commercial vulnerability scanner; Nessus Essentials is free for 16 IPs."),
+    ("netdiscover", "scan,net", "ARP host discovery on the local network, active or passive."),
+    ("arp-scan", "scan,net", "ARP sweep of the local segment with MAC vendor lookup; finds hosts that drop ping."),
+    ("fping", "scan", "Pings many hosts in parallel for quick ICMP sweeps."),
+    ("sslscan", "scan", "Supported TLS versions, ciphers and certificate details of a service."),
+    ("testssl.sh", "scan,web", "Thorough TLS checks including known flaws (Heartbleed, ROBOT, weak "
+     "ciphers). Kali installs it as testssl."),
+    ("sslyze", "scan", "Scriptable Python TLS configuration scanner."),
+    ("enum4linux-ng", "scan,ad", "SMB, RPC and LDAP enumeration of Windows and Samba hosts: users, "
+     "groups, shares, password policy. Rewrite of the unmaintained enum4linux."),
+    ("smbmap", "scan,ad", "Lists SMB shares and your access to each across hosts; can browse, search "
+     "and download."),
+    ("smbclient", "scan,ad", "Samba's FTP-like SMB client: list shares, browse, get and put files."),
+    ("rpcclient", "scan,ad", "Samba MS-RPC client: enumerate users, groups and SIDs over null or "
+     "authenticated sessions."),
+    ("ldapsearch", "scan,ad", "OpenLDAP query client: test anonymous binds, dump directory objects."),
+    ("snmpwalk", "scan", "Walks an SNMP tree with a community string: interfaces, processes, software, users."),
+    ("onesixtyone", "scan,crack", "Fast SNMP community string brute forcer."),
+    ("showmount", "scan", "Lists a host's NFS exports and who may mount them."),
+    ("ike-scan", "scan", "IPsec VPN discovery and fingerprinting; aggressive mode exposes a crackable PSK hash."),
+    ("whatweb", "scan,web,recon", "Identifies web technologies: CMS, frameworks, server versions, analytics."),
+    ("wafw00f", "scan,web", "Detects and names the WAF in front of a site."),
+    ("whatport", "scan", "whattools: port and service lookup with pentest notes."),
+
+    # ---- web ----
+    ("burpsuite", "web", "Intercepting proxy with Repeater and Intruder; the scanner and full-speed "
+     "Intruder need Pro."),
+    ("caido", "web", "Lightweight intercepting proxy written in Rust; a newer alternative to Burp."),
+    ("zaproxy", "web", "ZAP (formerly OWASP ZAP): free intercepting proxy with active and passive "
+     "scanners and automation."),
+    ("mitmproxy", "web,mobile", "Scriptable intercepting proxy for HTTP and HTTPS, with Python addons "
+     "and a terminal UI."),
+    ("ffuf", "web", "Fast web fuzzer: directories, vhosts, parameters, anything marked FUZZ."),
+    ("feroxbuster", "web", "Recursive content discovery written in Rust."),
+    ("gobuster", "web,recon", "Brute forcing in Go: directories, DNS subdomains, vhosts, S3 buckets."),
+    ("dirsearch", "web", "Python web path scanner with a good built-in wordlist."),
+    ("wfuzz", "web", "Older Python web fuzzer; ffuf covers the same ground faster."),
+    ("kiterunner", "web", "API route discovery using wordlists built from real API specs."),
+    ("arjun", "web", "Finds hidden HTTP parameters on an endpoint."),
+    ("paramspider", "web,recon", "Mines parameterised URLs for a domain from web archives."),
+    ("linkfinder", "web,recon", "Extracts endpoints and paths from JavaScript files."),
+    ("gf", "web", "grep wrapper with saved patterns for interesting parameters (ssrf, redirect, sqli) "
+     "(tomnomnom)."),
+    ("qsreplace", "web", "Replaces query string values across a URL list, for mass payload tests (tomnomnom)."),
+    ("sqlmap", "web,exploit", "Automatic SQL injection detection and exploitation across database engines."),
+    ("commix", "web,exploit", "Command injection detection and exploitation."),
+    ("SSTImap", "web,exploit", "Server-side template injection detection and exploitation; maintained "
+     "successor to tplmap."),
+    ("dalfox", "web", "XSS scanner with parameter analysis and DOM checks."),
+    ("corsy", "web", "CORS misconfiguration scanner."),
+    ("crlfuzz", "web", "CRLF injection scanner."),
+    ("smuggler", "web", "HTTP request smuggling detector (CL.TE, TE.CL and variants)."),
+    ("jwt_tool", "web", "JWT testing: alg none, key confusion, weak secrets, claim tampering."),
+    ("graphw00f", "web", "Fingerprints which GraphQL server engine an endpoint runs."),
+    ("clairvoyance", "web", "Rebuilds a GraphQL schema from error suggestions when introspection is off."),
+    ("interactsh-client", "web", "Out-of-band interaction catcher (ProjectDiscovery) for blind SSRF, "
+     "XXE and RCE."),
+    ("wpscan", "web", "WordPress scanner: version, plugins, themes, users. Vulnerability data needs a free API token."),
+    ("cewl", "web,crack", "Spiders a site and builds a wordlist from its words."),
+    ("beef", "web,exploit", "Browser Exploitation Framework: hooks browsers through XSS and drives them. "
+     "Kali package beef-xss."),
+    ("whatcode", "web", "whattools: HTTP status codes with testing notes, header hints from curl "
+     "output, 403 bypass requests."),
+    ("whatenc", "web", "whattools: peels encoding layers and decodes JWTs and Flask cookies."),
+
+    # ---- exploit ----
+    ("metasploit", "exploit,post", "Exploitation framework: exploits, auxiliary scanners, payloads, "
+     "post modules, Meterpreter. Start it with msfconsole."),
+    ("msfvenom", "exploit", "Metasploit's standalone payload generator and encoder."),
+    ("searchsploit", "exploit", "Offline search of an Exploit-DB copy; can take nmap XML and copy an "
+     "exploit to the current folder."),
+    ("setoolkit", "exploit", "Social-Engineer Toolkit: phishing, site cloning and payload delivery for "
+     "authorised tests."),
+    ("gophish", "exploit", "Phishing simulation platform: campaigns, landing pages, click and submit tracking."),
+
+    # ---- ad ----
+    ("netexec", "ad,post,crack", "Swiss army knife for SMB, LDAP, WinRM, MSSQL, SSH, RDP and more: "
+     "password spraying, enumeration, command execution, modules. Binary nxc; maintained fork of CrackMapExec."),
+    ("crackmapexec", "ad", "No longer maintained; use netexec (nxc), its maintained fork."),
+    ("impacket", "ad,exploit,post", "Python protocol library and scripts for SMB, MSRPC, Kerberos and "
+     "LDAP: psexec, wmiexec, secretsdump, ntlmrelayx, GetUserSPNs and more. Kali names them impacket-<script>."),
+    ("secretsdump", "ad,post", "impacket: SAM, LSA secrets and NTDS.dit hashes, remotely or from saved "
+     "hives; DCSync with replication rights."),
+    ("ntlmrelayx", "ad", "impacket: relays captured NTLM authentication to SMB, LDAP, HTTP and AD CS."),
+    ("GetUserSPNs", "ad", "impacket: Kerberoasting; requests service tickets for accounts with an SPN, "
+     "cracked offline."),
+    ("GetNPUsers", "ad", "impacket: AS-REP roasting; hashes for accounts that skip Kerberos pre-auth."),
+    ("bloodhound", "ad", "Graphs Active Directory relationships to find attack paths. Use the "
+     "Community Edition; legacy BloodHound 4.x is no longer maintained."),
+    ("bloodhound-python", "ad", "Python BloodHound collector, runs from Linux. Match its version to "
+     "your BloodHound (CE or legacy)."),
+    ("sharphound", "ad", "C# BloodHound collector, run on a domain-joined Windows host."),
+    ("kerbrute", "ad,crack", "Kerberos username enumeration and password spraying via pre-authentication."),
+    ("rubeus", "ad,post", "C# Kerberos toolkit: roasting, ticket requests and renewal, pass-the-ticket, "
+     "delegation abuse."),
+    ("mimikatz", "ad,post", "Windows credential extraction: LSASS secrets, Kerberos tickets, DCSync, "
+     "pass-the-hash."),
+    ("pypykatz", "ad,post", "mimikatz in Python: parses LSASS minidumps and registry hives offline."),
+    ("responder", "ad,net", "LLMNR, NBT-NS and mDNS poisoner with rogue servers that capture NetNTLM hashes."),
+    ("mitm6", "ad,net", "Takes over IPv6 DNS through DHCPv6 so Windows hosts authenticate to you; "
+     "pair with ntlmrelayx."),
+    ("coercer", "ad", "Forces Windows hosts to authenticate to you through many MS-RPC methods "
+     "(PetitPotam, PrinterBug and others)."),
+    ("krbrelayx", "ad", "Kerberos relaying and unconstrained delegation abuse toolkit."),
+    ("certipy", "ad", "AD CS enumeration and abuse (the ESC1 onward attack paths). Kali installs it as certipy-ad."),
+    ("bloodyAD", "ad", "AD privilege escalation over LDAP from Linux: reset passwords, change group "
+     "membership, write attributes."),
+    ("targetedKerberoast", "ad", "Sets an SPN on accounts you can write to, roasts them, then removes it."),
+    ("ldapdomaindump", "ad", "Dumps users, groups, computers and policy over LDAP to HTML, JSON and grep files."),
+    ("powerview", "ad", "PowerShell AD enumeration from PowerSploit; the project is archived but the "
+     "script is still widely used."),
+    ("evil-winrm", "ad,post", "WinRM shell with upload, download, script loading and pass-the-hash."),
+    ("whatwin", "ad", "whattools: Windows event IDs, NTSTATUS and Kerberos codes, SIDs, RIDs, "
+     "userAccountControl flags."),
+
+    # ---- privesc ----
+    ("linpeas", "privesc", "Linux privilege escalation enumeration script (PEASS-ng) with colour-ranked findings."),
+    ("winpeas", "privesc", "Windows privilege escalation enumeration (PEASS-ng), as an exe or a batch file."),
+    ("lse", "privesc", "linux-smart-enumeration: privesc checks in verbosity levels, quieter than linpeas."),
+    ("pspy", "privesc", "Watches new processes without root: catches cron jobs and the arguments they run with."),
+    ("linux-exploit-suggester", "privesc", "Lists kernel exploits that may apply to the running kernel "
+     "version."),
+    ("wesng", "privesc", "Windows Exploit Suggester Next Generation: missing patches and their "
+     "exploits from systeminfo output."),
+    ("privesccheck", "privesc", "PowerShell Windows privilege escalation checks (itm4n), maintained and "
+     "readable."),
+    ("powerup", "privesc", "PowerShell Windows privesc checks from PowerSploit (archived)."),
+    ("sharpup", "privesc", "C# port of the PowerUp checks."),
+    ("seatbelt", "privesc,post", "C# host survey of security-relevant settings and artefacts."),
+    ("printspoofer", "privesc", "SeImpersonatePrivilege to SYSTEM through the print spooler's named pipe."),
+    ("godpotato", "privesc", "SeImpersonatePrivilege to SYSTEM through DCOM, works on current Windows versions."),
+    ("whatsuid", "privesc", "whattools: triage of find, ls, sudo -l, getcap and id output: what is "
+     "stock, what escalates and how."),
+    ("whatchmod", "privesc", "whattools: octal and symbolic permissions both ways, umask, find commands."),
+
+    # ---- crack ----
+    ("hashcat", "crack", "GPU password cracker: hundreds of hash modes, rules, masks and combinator attacks."),
+    ("john", "crack", "John the Ripper (jumbo): CPU-friendly cracker with format autodetection, plus "
+     "*2john extractors for zip, ssh keys, office files, KeePass and more."),
+    ("hydra", "crack", "Online login brute forcer for dozens of protocols, web forms included."),
+    ("medusa", "crack", "Parallel online login brute forcer, modular by protocol."),
+    ("crunch", "crack", "Generates wordlists from a charset, a length range or a pattern."),
+    ("cupp", "crack", "Builds a wordlist from facts about one person: names, dates, pets."),
+    ("name-that-hash", "crack", "Identifies hash types and gives hashcat and john formats."),
+    ("seclists", "crack,web", "Wordlist collection: usernames, passwords, web paths, fuzzing payloads. "
+     "In /usr/share/seclists on Kali."),
+    ("whathash", "crack", "whattools: hash identifier with the hashcat mode, john format and a ready command."),
+    ("whatnum", "crack", "whattools: hashcat masks for mobile phone number formats by country."),
+
+    # ---- wireless ----
+    ("aircrack-ng", "wireless", "Wi-Fi suite: airmon-ng monitor mode, airodump-ng capture, aireplay-ng "
+     "injection, aircrack-ng WEP and WPA cracking."),
+    ("hcxdumptool", "wireless", "Captures PMKIDs and WPA handshakes from access points and clients."),
+    ("hcxtools", "wireless", "Converts captures to hashcat format; hcxpcapngtool writes mode 22000 hashes."),
+    ("wifite", "wireless", "Automates Wi-Fi attacks by driving aircrack-ng, hcxdumptool and reaver."),
+    ("reaver", "wireless", "WPS PIN brute force, plus Pixie Dust; wash lists WPS-enabled networks."),
+    ("kismet", "wireless", "Passive wireless detector and sniffer for Wi-Fi, Bluetooth and SDR, with a web UI."),
+    ("eaphammer", "wireless", "WPA-Enterprise evil twin that captures EAP credentials."),
+    ("bettercap", "wireless,net", "Network attack framework: Wi-Fi, BLE, ARP and DNS spoofing, proxies, "
+     "with a web UI."),
+
+    # ---- net ----
+    ("wireshark", "net", "Packet capture and protocol analysis GUI."),
+    ("tshark", "net", "Wireshark's command line: capture, filter and extract fields in scripts."),
+    ("tcpdump", "net", "Command line packet capture with BPF filters; on almost every Linux box."),
+    ("scapy", "net", "Python library to build, send, sniff and dissect packets."),
+
+    # ---- post ----
+    ("chisel", "post", "TCP and UDP tunnels over HTTP, including a SOCKS proxy, for pivoting."),
+    ("ligolo-ng", "post", "Pivoting through a tun interface: route to the internal network without proxychains."),
+    ("sshuttle", "post", "VPN over SSH: routes subnets through any host you can SSH to, no root on the far end."),
+    ("socat", "post", "Bidirectional relay: port forwards, TLS wrappers, full TTY shells."),
+    ("netcat", "post", "Raw TCP and UDP connections, listeners and file transfer (nc; ncat from nmap adds TLS)."),
+    ("sliver", "post", "Open-source C2 framework (Bishop Fox) with implants over mTLS, WireGuard, HTTP(S) and DNS."),
+    ("havoc", "post", "Open-source C2 framework with a GUI client."),
+    ("mythic", "post", "Collaborative C2 framework with plug-in agents and transports."),
+    ("empire", "post", "PowerShell and C# C2 framework maintained by BC Security; Starkiller is its GUI."),
+    ("lazagne", "post", "Recovers saved passwords on a host: browsers, mail clients, Wi-Fi, databases."),
+
+    # ---- mobile ----
+    ("frida", "mobile,reverse", "Dynamic instrumentation: hook functions in running apps on Android, "
+     "iOS and desktop."),
+    ("objection", "mobile", "Frida-based runtime toolkit: SSL pinning bypass, keychain and file browsing, "
+     "root detection bypass."),
+    ("jadx", "mobile,reverse", "Decompiles APK and DEX to Java, with a GUI and search."),
+    ("apktool", "mobile", "Decodes APK resources and smali, then rebuilds the app after changes."),
+    ("mobsf", "mobile", "Mobile Security Framework: static and dynamic analysis of APK and IPA, web UI."),
+    ("adb", "mobile", "Android Debug Bridge: shell, install, logcat, port forwarding."),
+    ("apkleaks", "mobile,recon", "Scans an APK for URLs, endpoints and secrets."),
+    ("drozer", "mobile", "Tests an Android app's IPC attack surface: activities, services, content providers."),
+    ("apk-mitm", "mobile", "Patches an APK to trust user CAs and drop certificate pinning."),
+    ("reflutter", "mobile", "Patches Flutter apps so their traffic can be intercepted."),
+
+    # ---- reverse ----
+    ("ghidra", "reverse", "NSA reverse engineering suite with a decompiler for many architectures."),
+    ("radare2", "reverse", "Command line reversing framework; Cutter is a GUI built on its fork, rizin."),
+    ("pwndbg", "reverse", "gdb plugin for exploit development: heap, registers, context on every stop."),
+    ("gef", "reverse", "Single-file gdb plugin for exploit development."),
+    ("pwntools", "reverse,exploit", "Python CTF and exploit development library: tubes, ELF parsing, ROP, "
+     "packing; ships checksec."),
+    ("checksec", "reverse,privesc", "Shows binary hardening: NX, PIE, stack canary, RELRO, FORTIFY."),
+    ("ROPgadget", "reverse", "Finds ROP gadgets in binaries and can build simple chains."),
+    ("ropper", "reverse", "ROP gadget finder with semantic search."),
+    ("one_gadget", "reverse", "Finds single-gadget execve('/bin/sh') offsets in libc."),
+    ("binwalk", "reverse", "Firmware analysis: finds and extracts embedded files and filesystems."),
+    ("angr", "reverse", "Python binary analysis platform with symbolic execution."),
+    ("strace", "reverse,privesc", "Traces system calls of a process: files opened, network, failures."),
+    ("ltrace", "reverse", "Traces library calls of a process, such as strcmp against a hardcoded password."),
+    ("ilspy", "reverse", "Cross-platform .NET decompiler."),
+    ("dnspyex", "reverse", ".NET debugger and decompiler; maintained fork of the archived dnSpy."),
+    ("upx", "reverse", "Executable packer; upx -d unpacks binaries packed with it."),
+]
+
+ALIASES = {"nxc": "netexec", "cme": "crackmapexec", "msfconsole": "metasploit", "msf": "metasploit",
+           "zap": "zaproxy", "httpx-toolkit": "httpx", "certipy-ad": "certipy", "gvm": "openvas",
+           "testssl": "testssl.sh", "beef-xss": "beef", "burp": "burpsuite", "nc": "netcat",
+           "ncat": "netcat", "r2": "radare2", "dnspy": "dnspyex", "lse.sh": "lse",
+           "peas": "linpeas", "set": "setoolkit", "les": "linux-exploit-suggester",
+           "rockyou": "seclists", "hcxpcapngtool": "hcxtools", "airodump-ng": "aircrack-ng",
+           "aireplay-ng": "aircrack-ng", "airmon-ng": "aircrack-ng", "wash": "reaver",
+           "proxychains": "proxychains4"}
+
+BY_NAME = {t[0].lower(): t for t in TOOLS}
+
+
+def die(msg):
+    print(f"whatkit: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def safe(s, n=60):
+    """Echoed input never puts control characters on the terminal."""
+    s = "".join(c if c.isprintable() else "?" for c in str(s))
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def col(s, c):
+    return f"\033[{c}m{s}\033[0m" if COLOR else s
+
+
+def cats(t):
+    return t[1].split(",")
+
+
+def by_name(word):
+    w = word.lower()
+    return BY_NAME.get(ALIASES.get(w, w))
+
+
+def matches(t, words):
+    text = " ".join((t[0], t[1].replace(",", " "), t[2])).lower()
+    return all(w.lower() in text for w in words)
+
+
+def ordered(tools):
+    return sorted(tools, key=lambda t: t[0].lower())
+
+
+# ---------- output ----------
+def width():
+    return max(60, min(shutil.get_terminal_size((100, 24)).columns, 120))
+
+
+def show(tools, with_cats):
+    if not TTY:
+        for name, cs, desc in tools:
+            print(f"{name}\t{cs}\t{desc}")
+        return
+    w = min(max(len(t[0]) for t in tools), 18)  # longer names get their own line
+    for name, cs, desc in tools:
+        # The tag wraps as one word (\0 holds its spaces), so it counts toward the width.
+        tag = "[" + cs.replace(",", ",\0") + "]"
+        lines = textwrap.wrap(desc + ("  " + tag if with_cats else ""), width=width() - w - 4,
+                              break_on_hyphens=False)
+        if with_cats:
+            lines[-1] = lines[-1][:-len(tag)] + col(tag.replace("\0", " "), "2")
+        if len(name) > w:
+            print(f"  {col(name, '1;32')}")
+        else:
+            lines[0] = f"{col(name.ljust(w), '1;32')}  {lines[0]}"
+        for i, line in enumerate(lines):
+            print(f"  {line}" if i == 0 and len(name) <= w else f"  {' ' * w}  {line}")
+
+
+def index():
+    counts = {c: sum(c in cats(t) for t in TOOLS) for c in CAT_NAMES}
+    if not TTY:
+        for c, desc in CATEGORIES:
+            print(f"{c}\t{counts[c]}\t{desc}")
+        return 0
+    print(f"{col('whatkit', '1')} {len(TOOLS)} tools.  whatkit <category> | <tool> | <words>   "
+          f"(--help for more)\n")
+    for c, desc in CATEGORIES:
+        print(f"  {col(c.ljust(9), '1;32')} {counts[c]:>3}  {desc}")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if args == ["--selftest"]:
+        return selftest()
+    for a in args:
+        if a.startswith("-"):
+            die(f"unknown option {safe(a)} (try --help)")
+    if not args:
+        return index()
+
+    first = args[0].lower()
+    first = CAT_ALIASES.get(first, first)
+    if first == "all":
+        hits = [t for t in TOOLS if matches(t, args[1:])]
+        if hits:
+            show(ordered(hits), with_cats=True)
+            return 0
+    elif first in CAT_NAMES:
+        hits = [t for t in TOOLS if first in cats(t) and matches(t, args[1:])]
+        if hits:
+            if TTY and len(args) == 1:
+                print(f"{col(first, '1')}  {dict(CATEGORIES)[first]}\n")
+            show(ordered(hits), with_cats=len(args) > 1)
+            return 0
+    else:
+        named = [by_name(a) for a in args]
+        if all(named):
+            seen = []
+            for t in named:
+                if t not in seen:
+                    seen.append(t)
+            show(seen, with_cats=True)
+            return 0
+        hits = [t for t in TOOLS if matches(t, args)]
+        if hits:
+            show(ordered(hits), with_cats=True)
+            return 0
+    print(f"whatkit: no match for {safe(' '.join(args))}", file=sys.stderr)
+    return 1
+
+
+def ascii(s):
+    return all(ord(c) < 128 for c in s)
+
+
+def selftest():
+    import subprocess
+    fails = 0
+
+    def fail(msg):
+        nonlocal fails
+        print(f"FAIL {msg}")
+        fails += 1
+
+    # Table invariants.
+    names = [t[0].lower() for t in TOOLS]
+    if len(set(names)) != len(names):
+        fail("duplicate tool names: " + ", ".join(sorted({n for n in names if names.count(n) > 1})))
+    for name, cs, desc in TOOLS:
+        if not name or any(c.isspace() for c in name) or not name.isprintable():
+            fail(f"bad name {name!r}")
+        if not cs or any(c not in CAT_NAMES for c in cs.split(",")) or len(set(cs.split(","))) != len(cs.split(",")):
+            fail(f"bad categories for {name}: {cs!r}")
+        if not desc or not ascii(desc) or not desc.isprintable() or desc != desc.strip() \
+                or "  " in desc or not desc.endswith("."):
+            fail(f"bad description for {name}")
+    for c in CAT_NAMES:
+        if not any(c in cats(t) for t in TOOLS):
+            fail(f"empty category {c}")
+    for a, target in ALIASES.items():
+        if target.lower() not in BY_NAME or a in BY_NAME or a in CAT_NAMES or a in CAT_ALIASES:
+            fail(f"alias {a} -> {target}")
+    for a, target in CAT_ALIASES.items():
+        if target not in CAT_NAMES or a in BY_NAME or a in CAT_NAMES:
+            fail(f"category alias {a} -> {target}")
+    for c in CAT_NAMES + ["all"]:
+        if c in BY_NAME:
+            fail(f"category {c} is also a tool name")
+    if not ascii(__doc__):
+        fail("non-ASCII in help")
+
+    hits = [t for t in TOOLS if "kerberos" in (t[0] + t[2]).lower() and "ad" in cats(t)]
+    by_lower = sorted(TOOLS, key=lambda t: t[0].lower())  # built here, not with ordered()
+    hits = [t for t in by_lower if t in hits]
+    cases = [  # (args, exit, expected stdout: exact if it ends in \n, else substring)
+        ([], 0, "recon\t"),
+        ([], 0, f"reverse\t{sum('reverse' in cats(t) for t in TOOLS)}\t"),
+        (["web"], 0, "\nffuf\tweb\tFast web fuzzer"),
+        (["WEB"], 0, "\nffuf\t"),
+        (["wifi"], 0, "aircrack-ng\twireless\t"),
+        (["ffuf"], 0, "ffuf\tweb\tFast web fuzzer: directories, vhosts, parameters, anything marked FUZZ.\n"),
+        (["NMAP"], 0, "nmap\tscan,recon\t"),
+        (["nxc"], 0, "netexec\tad,post,crack\t"),
+        (["nmap", "nxc", "nmap"], 0, "nmap\t"),
+        (["ad", "kerberos"], 0, "".join(f"{t[0]}\t{t[1]}\t{t[2]}\n" for t in hits)),
+        (["subdomain", "passive"], 0, "subfinder\trecon\t"),
+        (["all"], 0, "".join(f"{t[0]}\t{t[1]}\t{t[2]}\n" for t in by_lower)),
+        (["all", "whattools"], 0, "whathash\tcrack\t"),
+        (["web", "zzqqxx"], 1, ""),
+        (["nmap", "zzqqxx"], 1, ""),
+        (["zzqqxx"], 1, ""),
+        (["-x"], 2, ""),
+        (["web", "--bogus"], 2, ""),
+        (["\x1b[31mhi"], 1, ""),
+        (["--help"], 0, "Exit status"),
+    ]
+    env = dict(os.environ, NO_COLOR="1")
+    for args, code, want in cases:
+        r = subprocess.run([sys.executable, os.path.abspath(__file__)] + args,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, env=env)
+        if args == ["nmap", "nxc", "nmap"]:
+            ok = r.returncode == 0 and r.stdout.count("\n") == 2  # duplicates shown once
+        elif args == ["ad", "kerberos"]:
+            ok = r.returncode == 0 and r.stdout == want and "ffuf" not in r.stdout and len(hits) >= 3
+        elif want == "":
+            ok = r.returncode == code and r.stdout == ""
+        else:
+            ok = r.returncode == code and (r.stdout == want if want.endswith("\n") else want in r.stdout)
+        ok = ok and "\x1b" not in r.stdout + r.stderr
+        if not ok:
+            fail(f"{safe(' '.join(args))}: exit {r.returncode} (want {code})\n"
+                 f"     out {r.stdout[:200]!r}\n     err {r.stderr[:200]!r}")
+
+    # Terminal view: wrapped blocks, colour off with NO_COLOR, hostile input never echoed raw.
+    try:
+        import pty
+    except ImportError:  # no pty module (Windows): skip
+        pty = None
+    if pty:
+        for args, want in ((["ffuf"], b"ffuf  Fast web fuzzer"), (["web"], b"web  Web app testing"),
+                           ([], b"recon"), (["\x1b[31mhi"], b"no match for ?[31mhi")):
+            master, slave = pty.openpty()
+            p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + args,
+                                 stdout=slave, stderr=slave, env=env)
+            os.close(slave)
+            out = b""
+            while True:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:  # EIO: child gone, pty drained
+                    break
+                if not chunk:
+                    break
+                out += chunk
+            os.close(master)
+            p.wait()
+            if b"\x1b" in out or want not in out or b"\t" in out:
+                fail(f"tty view {safe(' '.join(args))}: exit {p.returncode}, out {out[:300]!r}")
+
+    # Reader already gone (whatkit all | head): exit 0, no traceback.
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "all"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    if p.wait() != 0 or b"Traceback" in err:
+        fail(f"closed stdout: exit {p.returncode}, err {err[-200:]!r}")
+    print(f"{len(cases) + 6} checks, {fails} failures")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    try:
+        try:
+            sys.exit(main())
+        finally:
+            sys.stdout.flush()  # a closed pipe must surface here, not at interpreter exit
+    except BrokenPipeError:  # whatkit all | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
