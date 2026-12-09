@@ -263,7 +263,9 @@ system_lookup() {
     [[ -r $NMAP_SERVICES ]] && out+=$'\n'$(awk -v q="${q,,}" '!/^#/ && tolower($1) ~ q {
         split($2,a,"/"); printf "%-11s %-8s %-22s nmap (open-freq %s)\n", a[1], a[2], $1, $3 }' "$NMAP_SERVICES" | head -50)
   fi
-  out=$(sed '/^$/d' <<<"$out" | sort -n -u)
+  # Dedupe on the whole line: `sort -n -u` compares only the numeric key and
+  # silently drops the other protocols/sources for the same port.
+  out=$(sed '/^$/d' <<<"$out" | sort -k1,1n -k2 -u)
   if [[ -n $out ]]; then echo "$out"; return 0; fi
   echo "no match"; return 1
 }
