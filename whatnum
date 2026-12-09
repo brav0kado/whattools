@@ -231,14 +231,18 @@ def lookup(q):
         digits = num.lstrip("+")
         if digits.startswith("00"):
             digits = digits[2:]
-        if len(digits) <= 3:                      # dialing code
+        if len(digits) <= 3:
+            # No dialing code starts with 0, so a short 0... is a partial national number.
+            if not intl and digits.startswith("0"):
+                raise LookupError(f"'{raw}' is too short to identify; "
+                                  "give the full number, or +cc for a dialing code")
             return [(c, None) for c in C if c.cc == digits]
         return identify(digits, intl)            # full number
     ql = raw.lower()
     if len(ql) == 2:
-        exact = [c for c in C if c.iso.lower() == ql]
-        if exact:
-            return [(c, None) for c in exact]
+        # Two letters means an ISO code or short alias (uk); substring matching
+        # here gave junk like "ar" -> Denmark, Saudi Arabia.
+        return [(c, None) for c in C if c.iso.lower() == ql or ql in c.aliases]
     return [(c, None) for c in C
             if ql in c.name.lower() or ql in c.aliases or ql == c.iso.lower()]
 
@@ -247,11 +251,14 @@ def main():
     args = sys.argv[1:]
     if len(args) > 1:
         sys.exit("usage: whatnum [iso|name|+cc|number]")
-    if not args:
+    if not args or not args[0].strip():
         return list_all()
     if args[0] in ("-h", "--help"):
         print(__doc__.strip()); return
-    res = lookup(args[0])
+    try:
+        res = lookup(args[0])
+    except LookupError as e:
+        sys.exit(f"whatnum: {e}")
     if not res:
         sys.exit(f"whatnum: no match for '{args[0]}' (run without args to list)")
     if not TTY:
