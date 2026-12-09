@@ -37,7 +37,7 @@ whatport --help         # usage and examples for one tool
 | `whatwin` | Python 3.7+ | Windows event IDs, NTSTATUS and Kerberos codes, SIDs, RIDs and userAccountControl flags, with attack and detection notes |
 | `whatwhat` | Python 3.6+ | List the installed tools and what they do |
 
-No pip installs: the Python tools use the standard library only. Every tool prints its usage with `--help`; all but whatnum also check themselves with `--selftest`.
+No pip installs: the Python tools use the standard library only. Every tool prints its usage with `--help` and checks itself with `--selftest`.
 
 ## Disclaimer
 

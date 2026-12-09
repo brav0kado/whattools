@@ -8,9 +8,11 @@ whatnum - hashcat masks for mobile phone number formats, by country.
   whatnum +27 | 27 | 0027 by dialing code
   whatnum 0821234567      identify a number and show matching masks
   whatnum za > za.hcmask  stdout not a tty -> raw .hcmask lines only
+  whatnum --selftest      run the built-in checks
 
 Then: hashcat -a 3 -m 22000 capture.hc22000 za.hcmask   (WPA passwords that are phone numbers)
 Each country gets national, bare and international (with and without +) forms.
+NO_COLOR is honoured.
 Exit status: 0 found, 1 no match, 2 bad input.
 
 Pattern mini-language (data table below):
@@ -270,6 +272,8 @@ def main():
         return list_all()
     if args[0] in ("-h", "--help"):
         print(__doc__.strip()); return
+    if args[0] == "--selftest":
+        sys.exit(selftest())
     if args[0].startswith("-"):
         fail(f"unknown option {safe(args[0])} (try --help)", 2)
     try:
@@ -285,11 +289,145 @@ def main():
     print(col("hashcat -a 3 -m 22000 cap.hc22000 <flags> '<mask>'", "2"))
 
 
+def sample(toks):
+    """Smallest number a pattern accepts: one concrete instance to test against."""
+    return "".join(v if kind == "lit" else v[0] for kind, v in toks)
+
+
+def mask_regex(line):
+    """Read an .hcmask line back the way hashcat does, as an independent check on build()."""
+    *sets, mask = line.split(",")
+    named = {"d": DIG}
+    named.update({str(i + 1): cs for i, cs in enumerate(sets)})
+    rx, i = "", 0
+    while i < len(mask):
+        if mask[i] == "?":
+            k = mask[i + 1]
+            rx += re.escape("?") if k == "?" else f"[{named[k]}]"
+            i += 2
+        else:
+            rx += re.escape(mask[i]); i += 1
+    return rx
+
+
+def check_data():
+    """Table invariants: a typo in C should fail here, not mid-crack."""
+    errs, isos = [], set()
+    for c in C:  # identify() parses every pattern, so a broken one must stop the checks here
+        for p in c.patterns:
+            try:
+                parse(p)
+            except ValueError:
+                errs.append(f"{c.iso}: unclosed [ in {p}")
+    if errs:
+        return errs
+    for c in C:
+        if c.iso in isos or not re.fullmatch(r"[A-Z]{2}", c.iso):
+            errs.append(f"{c.iso}: bad or duplicate ISO code")
+        isos.add(c.iso)
+        if not re.fullmatch(r"[1-9]\d{0,2}", c.cc) or not re.fullmatch(r"\d?", c.trunk):
+            errs.append(f"{c.iso}: bad dialing code or trunk")
+        for p in c.patterns:
+            toks = parse(p)
+            if any(k == "lit" and not v.isdigit() for k, v in toks) or any(k == "set" and not v for k, v in toks):
+                errs.append(f"{c.iso}: bad token in {p}"); continue
+            num = sample(toks)
+            for label, prefix in variants(c):
+                try:
+                    mask, sets, ks, _ = build(prefix, toks)
+                except ValueError as e:
+                    errs.append(f"{c.iso}: {e}"); continue
+                digits = prefix.lstrip("+") + num
+                try:
+                    mrx = mask_regex(hcmask_line(mask, sets))
+                except (KeyError, IndexError):
+                    mrx = None
+                if not mrx or not re.fullmatch(mrx, prefix + num):
+                    errs.append(f"{c.iso} {label} {p}: mask {mask} misses {prefix + num}")
+                hits = dict((h.iso, only) for h, only in identify(digits, label.startswith("intl")))
+                if (label, p) not in hits.get(c.iso, ()):
+                    errs.append(f"{c.iso} {label} {p}: identify() misses {digits}")
+    return errs
+
+
+def selftest():
+    import subprocess
+    fails = 0
+    for e in check_data():
+        print(f"FAIL data: {e}"); fails += 1
+    za = "".join(f"678,{p}?1?d?d?d?d?d?d?d?d\n" for p in ("0", "", "27", "+27"))
+    cases = [  # (args, exit, want: exact if it ends in \n, else substring, text stdout must lack)
+        (["za"], 0, za, None),
+        (["ZA"], 0, za, None),
+        (["south africa"], 0, za, None),
+        (["rsa"], 0, za, None),                                        # alias
+        (["+27"], 0, za, None),
+        (["0027"], 0, za, None),
+        (["27"], 0, za, None),
+        (["0821234567"], 0, "678,0?1?d?d?d?d?d?d?d?d", "678,27"),   # national number: national form only
+        (["082-123-4567"], 0, "678,0?1?d?d?d?d?d?d?d?d", None),     # separators ignored
+        (["+27 82 123 4567"], 0, "678,+27?1?d?d?d?d?d?d?d?d", "678,0?1"),
+        (["+4740000000"], 0, "49,47?1?d?d?d?d?d?d?d", "123456789,?1"),  # +: no national/bare forms (MX)
+        (["uk"], 0, "07?d?d?d?d?d?d?d?d?d", None),
+        (["7"], 0, "89?d?d?d?d?d?d?d?d?d", None),
+        (["0821234567"], 0, "35789,0?1?d?d?d?d?d?d?d?d", None),        # ambiguous: Vietnam too                    # Russia: trunk 8
+        (["1"], 0, "23456789,+1?1?d?d?1?d?d?d?d?d?d", None),          # US and CA share NANP
+        ([], 0, "678,0?1?d?d?d?d?d?d?d?d", None),                    # piped list: every mask
+        (["ar"], 1, "", None),                                         # 2 letters: no substring match
+        (["xx"], 1, "", None),
+        (["+999"], 1, "", None),
+        (["1" * 40], 1, "", None),
+        (["\x1b[31mhi"], 1, "", None),
+        (["02"], 2, "", None),                                         # too short to identify
+        (["za", "gb"], 2, "", None),
+        (["-x"], 2, "", None),
+        (["--help"], 0, "Exit status", None),
+    ]
+    env = dict(os.environ, NO_COLOR="1")
+    me = [sys.executable, os.path.abspath(__file__)]
+    for args, code, want, lacks in cases:
+        r = subprocess.run(me + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, env=env)
+        out = r.stdout
+        ok = r.returncode == code and (out == want if want.endswith("\n") else want in out)
+        ok = ok and not (lacks and lacks in out) and "\x1b" not in out + r.stderr
+        lines = out.splitlines()
+        ok = ok and (args == ["--help"] or len(lines) == len(set(lines)))    # .hcmask has no repeats
+        if not ok:
+            print(f"FAIL {safe(' '.join(args))}: exit {r.returncode} (want {code})\n"
+                  f"     out {out[:200]!r}\n     err {r.stderr[:200]!r}")
+            fails += 1
+    n = len(cases) + 1
+    try:  # the terminal view, through a pseudo-terminal
+        import pty
+        master, slave = pty.openpty()
+        r = subprocess.run(me + ["za"], stdout=slave, stderr=subprocess.PIPE, env=env)
+        os.close(slave)
+        out = b""
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:  # EIO: child gone, pty drained
+                break
+            if not chunk:
+                break
+            out += chunk
+        os.close(master)
+        text = out.decode()
+        if not (r.returncode == 0 and "South Africa (ZA, +27)" in text and "hashcat -a 3" in text
+                and "\x1b" not in text):
+            print(f"FAIL tty view: exit {r.returncode}, out {text[:200]!r}"); fails += 1
+    except ImportError:  # no pty module (Windows): skip
+        n -= 1
+    print(f"{n} cases + data checks, {fails} failures")
+    return 1 if fails else 0
+
+
 if __name__ == "__main__":
     try:
         main()
-    except BrokenPipeError:
+    except BrokenPipeError:  # whatnum | head
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        sys.exit(1)
+        sys.exit(0)
     except KeyboardInterrupt:
         sys.exit(130)
