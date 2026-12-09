@@ -1,0 +1,1403 @@
+#!/usr/bin/env python3
+r"""
+whatenc - what encoding is this? Peels layers until something readable is left.
+
+  whatenc VGhlIHBhc3N3b3JkIGlz...       base64, hex, URL, rot13 ... as many layers as it takes
+  whatenc data.txt                      one argument naming an existing file reads that file
+  whatenc data.hex -o out               xxd/hexdump/od dumps, gzip/bzip2/xz/zlib, single-file tar/zip
+  whatenc eyJhbGciOiJIUzI1NiJ9...       JWT: header, claims, times; alg none, expiry, jku/kid notes
+  whatenc 'Authorization: Basic ...'    pasted headers, Bearer tokens, data: URIs, powershell -enc
+  whatenc '.eJyrVkrLz1...'              Flask session cookies
+  cat tokens | whatenc -l               one input per line
+  whatenc --selftest                    run the built-in checks
+
+Layers: base64 (standard or url-safe, padding optional, spaces that were +), base32, base58,
+base85, hex (any separators, 0x, \x), xxd, hexdump and od dumps, binary, decimal byte lists,
+URL percent, HTML entities, backslash escapes, quoted-printable, Morse, UTF-16, gzip, zlib,
+raw deflate, bzip2, xz/lzma, zstd (Python 3.14+), tar, zip, and rot13/Caesar/rot47, reversal
+and single-byte XOR when the result reads as English or decodes further.
+A layer counts only if it decodes cleanly and gives text or a known file type, so a random
+string or a password stays as it is. Several arguments are joined with spaces.
+
+Output: on a terminal, the layers and the result (binary as a hex dump, control characters
+shown escaped). Piped, the decoded bytes themselves, with the layer chain on stderr (-q hides
+it); JWTs and Flask cookies come out as one JSON object per token. -l gives TSV: input,
+layers, result (escaped). -o FILE writes the result to a new file.
+Exit status: 0 decoded, 1 nothing to decode, 2 bad input.
+"""
+import base64
+import bz2
+import datetime as dt
+import hashlib
+import html
+import io
+import json
+import lzma
+import math
+import os
+import quopri
+import re
+import struct
+import sys
+import tarfile
+import time
+import urllib.parse
+import zipfile
+import zlib
+
+try:  # Python 3.14+
+    from compression import zstd
+except ImportError:
+    zstd = None
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+MAX_IN = 64 << 20      # input cap
+MAX_OUT = 64 << 20     # per decompression: a 10 KB gzip bomb must not eat the RAM
+MAX_NODES = 600        # search budget: stays well under a second on ordinary input
+MAX_DEPTH = 200        # onion challenges run to 50+ base64 layers
+SHOW_BYTES = 16384     # terminal shows this much of a result; pipe or -o for the rest
+STEP_BONUS = 0.02      # equal-looking results: prefer the longer clean chain
+CIPHER_MARGIN = 0.1    # a rot/XOR step must end clearly better than the text it started from
+
+# Decoders signal "not this encoding" by raising; anything here means exactly that.
+DECODE_ERRORS = (ValueError, LookupError, EOFError, OSError, RuntimeError, NotImplementedError,
+                 OverflowError, struct.error, zlib.error, lzma.LZMAError, zipfile.BadZipFile,
+                 tarfile.TarError) + ((zstd.ZstdError,) if zstd else ())
+
+
+def die(msg, code=2):
+    print(f"whatenc: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"whatenc: {msg}", file=sys.stderr)
+
+
+def col(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else s
+
+
+def safe(s, limit=60):
+    """One-line echo of untrusted text: control characters become ? so a crafted
+    input can't inject terminal escape sequences."""
+    s = "".join(c if c.isprintable() else "?" for c in s)
+    return s[:limit - 3] + "..." if len(s) > limit else s
+
+
+def esc(b, limit=None):
+    """Bytes as one escaped line (TSV cells, stderr): \\ \t \n \r and non-printables
+    as escapes, valid UTF-8 kept readable."""
+    s = b.decode("utf-8", "backslashreplace")
+    out = []
+    for c in s:
+        if c == "\\":
+            out.append("\\\\")
+        elif c in "\t\n\r":
+            out.append({"\t": "\\t", "\n": "\\n", "\r": "\\r"}[c])
+        elif not c.isprintable():
+            out.append(f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}")
+        else:
+            out.append(c)
+    s = "".join(out)
+    return s[:limit - 3] + "..." if limit and len(s) > limit else s
+
+
+def show_text(s):
+    """Multi-line text for the terminal: newlines and tabs kept, every other
+    non-printable (escapes, bidi overrides) shown as a dim escape."""
+    out = []
+    for c in s:
+        if c in "\n\t" or c.isprintable():
+            out.append(c)
+        else:
+            out.append(col(f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}", "2"))
+    return "".join(out)
+
+
+# ---------- what the bytes are ----------
+PRINTABLE = bytes(range(0x20, 0x7F)) + b"\t\n\r"
+WORDISH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \t\r\n"
+              ".,:;'\"-_/@!?(){}[]=+<>&#*%$")
+
+
+def as_text(b):
+    """The bytes as str if they read as text (UTF-8, 97% printable), else None.
+    Long input is judged on its first 64 KB."""
+    if not b:
+        return None
+    sample = b[:65536]
+    try:
+        s = sample.decode("utf-8")
+    except UnicodeDecodeError as e:
+        if len(b) > len(sample) and e.start >= len(sample) - 3:
+            s = sample[:e.start].decode("utf-8")  # cut mid-character by the sample
+        else:
+            return None
+    if not s:
+        return None
+    good = sum(1 for c in s if c.isprintable() or c in "\n\r\t")
+    if good < 0.97 * len(s):
+        return None
+    return s
+
+
+def wordish(s):
+    return sum(1 for c in s if c in WORDISH or (c.isalpha() and ord(c) > 127)) / max(1, len(s))
+
+
+# (offset, magic, description, extension); checked on bytes that aren't text
+MAGIC = [
+    (0, b"\x1f\x8b", "gzip data", "gz"),
+    (0, b"BZh", "bzip2 data", "bz2"),
+    (0, b"\xfd7zXZ\x00", "xz data", "xz"),
+    (0, b"\x5d\x00\x00", "lzma data", "lzma"),
+    (0, b"\x28\xb5\x2f\xfd", "zstd data", "zst"),
+    (0, b"\x04\x22\x4d\x18", "LZ4 data (lz4 -d)", "lz4"),
+    (257, b"ustar", "tar archive", "tar"),
+    (0, b"PK\x03\x04", "zip archive (also docx, xlsx, jar, apk)", "zip"),
+    (0, b"PK\x05\x06", "empty zip archive", "zip"),
+    (0, b"7z\xbc\xaf\x27\x1c", "7-Zip archive (7z x)", "7z"),
+    (0, b"Rar!\x1a\x07", "RAR archive (unrar x)", "rar"),
+    (0, b"\x89PNG\r\n\x1a\n", "PNG image", "png"),
+    (0, b"\xff\xd8\xff", "JPEG image", "jpg"),
+    (0, b"GIF87a", "GIF image", "gif"),
+    (0, b"GIF89a", "GIF image", "gif"),
+    (0, b"%PDF-", "PDF document", "pdf"),
+    (0, b"\x7fELF", "ELF executable", "elf"),
+    (0, b"MZ", "Windows executable (MZ/PE)", "exe"),
+    (0, b"\xca\xfe\xba\xbe", "Java class file (or Mach-O fat binary)", "class"),
+    (0, b"\xcf\xfa\xed\xfe", "Mach-O executable", "macho"),
+    (0, b"SQLite format 3\x00", "SQLite database", "sqlite"),
+    (0, b"\xd4\xc3\xb2\xa1", "pcap capture", "pcap"),
+    (0, b"\xa1\xb2\xc3\xd4", "pcap capture", "pcap"),
+    (0, b"\x0a\x0d\x0d\x0a", "pcapng capture", "pcapng"),
+    (0, b"\xac\xed\x00\x05", "Java serialized object: deserialization target (ysoserial)", "ser"),
+    (0, b"\x00\x01\x00\x00\x00\xff\xff\xff\xff",
+     ".NET BinaryFormatter data: deserialization target (ysoserial.net)", "bin"),
+    (0, b"\xff\x01", "ASP.NET ViewState: check whether the MAC is enforced", "bin"),
+    (0, b"\x80\x02", "Python pickle: unpickling untrusted data runs code", "pkl"),
+    (0, b"\x80\x03", "Python pickle: unpickling untrusted data runs code", "pkl"),
+    (0, b"\x80\x04", "Python pickle: unpickling untrusted data runs code", "pkl"),
+    (0, b"\x80\x05", "Python pickle: unpickling untrusted data runs code", "pkl"),
+    (0, b"\x30\x82", "ASN.1 DER (certificate or key?): openssl asn1parse -inform DER", "der"),
+]
+
+
+def magic(b):
+    """(description, extension) of a known binary format, or None. Text never
+    matches: a string that happens to start with MZ is still a string."""
+    if as_text(b) is not None:
+        return None
+    for off, m, desc, ext in MAGIC:
+        if b[off:off + len(m)] == m:
+            return desc, ext
+    return None
+
+
+def entropy(b):
+    b = b[:65536]
+    if not b:
+        return 0.0
+    n = len(b)
+    return -sum(c / n * math.log2(c / n) for c in (b.count(bytes([i])) for i in range(256)) if c)
+
+
+# English letter frequencies (%), for telling a decoded sentence from rot13'd noise
+EN = dict(zip("abcdefghijklmnopqrstuvwxyz",
+              [8.2, 1.5, 2.8, 4.3, 12.7, 2.2, 2.0, 6.1, 7.0, 0.15, 0.77, 4.0, 2.4, 6.7, 7.5,
+               1.9, 0.095, 6.0, 6.3, 9.1, 2.8, 0.98, 2.4, 0.15, 2.0, 0.074]))
+EN_NORM = math.sqrt(sum(v * v for v in EN.values()))
+COMMON = set("""the be to of and in that have it for not on with he as you do at this but
+his by from they we say her she or an will my one all would there their what so up out if
+about who get which go me when make can like time no just him know take people into year your
+good some could them see other than then now look only come its over think also back after use
+two how our work first well way even new want because any these give day most us is are was
+were has had been am did does done password passwd flag key secret user admin root login hello
+world test here next level file data answer token code message""".split())
+
+
+def english(s):
+    """0..1: how much this reads as English (letter frequencies + common words)."""
+    s = s[:4096].lower()
+    counts = {}
+    for c in s:
+        if "a" <= c <= "z":
+            counts[c] = counts.get(c, 0) + 1
+    n = sum(counts.values())
+    if n < 4:
+        return 0.0
+    dot = sum(EN[c] * k for c, k in counts.items())
+    cos = dot / (EN_NORM * math.sqrt(sum(k * k for k in counts.values())))
+    freq = min(1.0, max(0.0, (cos - 0.7) / 0.22))
+    words = re.findall(r"[a-z]{2,}", s)
+    hit = sum(len(w) for w in words if w in COMMON) / n if words else 0.0
+    return min(1.0, 0.55 * freq + 0.45 * min(1.0, hit * 2.5) + (0.1 if " " in s and hit else 0))
+
+
+# ---------- tokens worth their own view ----------
+JWT_RE = re.compile(r"(?<![\w.-])eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
+                    r"(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*)?(?![\w.-])")
+FLASK_RE = re.compile(r"(?<![\w.-])(\.?)([A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]{4,8})\."
+                      r"([A-Za-z0-9_-]{27}|[A-Za-z0-9_-]{43}|[A-Za-z0-9_-]{64}|[A-Za-z0-9_-]{86})(?![\w.-])")
+FLAG_RE = re.compile(r"\b(?:flag|ctf|htb|thm|picoctf|ductf|[a-z0-9]{2,10}ctf)\{[^{}\s]{2,200}\}", re.I)
+PHP_RE = re.compile(r"(?:a:\d+:\{|O:\d+:\"[\w\\]+\":\d+:\{)")
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-([0-9a-fA-F])[0-9a-fA-F]{3}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+MAC_RE = re.compile(r"[0-9a-fA-F]{2}([:-])(?:[0-9a-fA-F]{2}\1){4}[0-9a-fA-F]{2}")
+HASH_RE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{128}|\$[0-9a-z]{1,6}\$\S+")
+
+
+def b64u(s):
+    s = s + "=" * (-len(s) % 4)
+    if not re.fullmatch(r"[A-Za-z0-9_-]*=*", s):
+        raise ValueError("not base64url")
+    return base64.urlsafe_b64decode(s)
+
+
+def parse_jwt(tok):
+    parts = tok.split(".")
+    try:
+        header = json.loads(b64u(parts[0]))
+    except DECODE_ERRORS:
+        return None
+    if not isinstance(header, dict) or "alg" not in header:
+        return None
+    jwe = len(parts) == 5
+    payload, sig = None, b""
+    if not jwe:
+        try:
+            raw = b64u(parts[1])
+            sig = b64u(parts[2])
+        except DECODE_ERRORS:
+            return None
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = raw.decode("utf-8", "backslashreplace")
+    return {"type": "jwt", "token": tok, "header": header, "payload": payload,
+            "jwe": jwe, "signature_bytes": len(sig)}
+
+
+def parse_flask(m):
+    compressed, data, ts, sig = m.groups()
+    try:
+        raw = b64u(data)
+        if compressed:
+            d = zlib.decompressobj()
+            raw = d.decompress(raw, MAX_OUT)
+            if not d.eof:
+                return None
+        payload = json.loads(raw)
+        stamp = int.from_bytes(b64u(ts), "big")
+    except DECODE_ERRORS:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return {"type": "flask", "token": m.group(0), "payload": payload, "timestamp": stamp,
+            "compressed": bool(compressed)}
+
+
+def tokens(s):
+    """JWTs and Flask session cookies anywhere in the text."""
+    found, spans = [], []
+    for m in JWT_RE.finditer(s):
+        j = parse_jwt(m.group(0))
+        if j:
+            found.append(j)
+            spans.append(m.span())
+    for m in FLASK_RE.finditer(s):
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        f = parse_flask(m)
+        if f:
+            found.append(f)
+    return found
+
+
+def when(t, now):
+    try:
+        stamp = dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OverflowError, OSError, ValueError, TypeError):
+        return str(t)
+    d = int(t - now)
+    a = abs(d)
+    for unit, n in (("y", 31536000), ("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        if a >= n or unit == "s":
+            rel = f"{a // n}{unit}"
+            break
+    return f"{stamp} ({'in ' + rel if d > 0 else rel + ' ago'})"
+
+
+def jwt_findings(j, now):
+    """(level, message) list: bad = exploitable as is, warn = worth testing, info."""
+    out = []
+    h, p = j["header"], j["payload"]
+    alg = str(h.get("alg", ""))
+    if j["jwe"]:
+        out.append(("info", f"JWE: payload encrypted ({alg}, {h.get('enc', '?')}), only the header is readable"))
+    elif alg.lower() == "none":
+        out.append(("bad", "alg none: unsigned. If the server accepts it, every claim can be forged"))
+    elif j["signature_bytes"] == 0:
+        out.append(("bad", "empty signature: test whether the server verifies it at all"))
+    if alg.upper().startswith("HS"):
+        out.append(("info", f"{alg} is HMAC: the secret can be cracked offline: "
+                            f"hashcat -m 16500 -a 0 jwt.txt wordlist"))
+    elif alg.upper()[:2] in ("RS", "ES", "PS"):
+        out.append(("info", "asymmetric: if the server takes alg from the token, try HS256 "
+                            "signed with its public key (algorithm confusion)"))
+    for k, msg in (("jku", "jku: key set fetched from a URL: point it at your own JWKS, or SSRF"),
+                   ("x5u", "x5u: certificate fetched from a URL: point it at your own, or SSRF"),
+                   ("jwk", "embedded jwk: the server may trust a key you supply (CVE-2018-0114)"),
+                   ("kid", "kid: often a file path or DB key: try ../../dev/null (empty key) and SQLi")):
+        if k in h:
+            out.append(("warn", msg))
+    if isinstance(p, dict):
+        exp, nbf, iat = (p.get(k) for k in ("exp", "nbf", "iat"))
+        if isinstance(exp, (int, float)):
+            if exp < now:
+                out.append(("warn", f"expired {when(exp, now)}: still try it, some servers skip the check"))
+        else:
+            out.append(("warn", "no exp: never expires"))
+        if isinstance(nbf, (int, float)) and nbf > now:
+            out.append(("info", f"not valid before {when(nbf, now)}"))
+        if isinstance(iat, (int, float)) and iat > now + 300:
+            out.append(("warn", f"issued in the future {when(iat, now)}: clock skew?"))
+    return out
+
+
+# ---------- decoders ----------
+# Each takes bytes and yields (name, output, note). Structural ones must decode
+# strictly (charset, length, padding, round trip) or yield nothing.
+B64STD = re.compile(rb"[A-Za-z0-9+/]+={0,2}")
+B64URL = re.compile(rb"[A-Za-z0-9_-]+={0,2}")
+
+
+def d_base64(b):
+    s = re.sub(rb"[\r\n\t]", b"", b.strip())
+    notes = []
+    if b" " in s:  # a + that went through a URL decoder or a form becomes a space
+        s = s.replace(b" ", b"+")
+        notes.append("spaces read as +")
+    if len(s) < 4:
+        return
+    if not B64STD.fullmatch(s):
+        if not B64URL.fullmatch(s):
+            return
+        s = s.translate(bytes.maketrans(b"-_", b"+/"))
+        notes.append("url-safe")
+    body = s.rstrip(b"=")
+    if len(body) % 4 == 1 or (s != body and len(s) % 4):
+        return
+    out = base64.b64decode(body + b"=" * (-len(body) % 4), validate=True)
+    if base64.b64encode(out).rstrip(b"=") != body:  # stray bits: not real base64
+        return
+    yield "base64", out, ", ".join(notes)
+
+
+B32 = re.compile(rb"[A-Z2-7]+=*")
+
+
+def d_base32(b):
+    s = re.sub(rb"\s", b"", b)
+    if s.islower():
+        s = s.upper()
+    if len(s) < 8 or not B32.fullmatch(s):
+        return
+    body = s.rstrip(b"=")
+    padded = body + b"=" * (-len(body) % 8)
+    if len(body) % 8 in (1, 3, 6) or s not in (body, padded):
+        return
+    out = base64.b32decode(padded)
+    if base64.b32encode(out).rstrip(b"=") == body:
+        yield "base32", out, ""
+
+
+B58 = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def d_base58(b):
+    s = b.strip()
+    if not 5 <= len(s) <= 4096 or s.strip(B58):
+        return
+    n = 0
+    for c in s:
+        n = n * 58 + B58.index(c)
+    lead = len(s) - len(s.lstrip(b"1"))
+    yield "base58", b"\0" * lead + n.to_bytes((n.bit_length() + 7) // 8, "big"), ""
+
+
+def d_base85(b):
+    s = b.strip()
+    if s.startswith(b"<~") and s.endswith(b"~>"):
+        yield "ascii85", base64.a85decode(s, adobe=True), ""
+        return
+    if len(s) < 10:
+        return
+    for name, fn in (("ascii85", base64.a85decode), ("base85", base64.b85decode)):
+        try:
+            yield name, fn(s), ""
+        except ValueError:
+            pass
+
+
+def d_hex(b):
+    s = b.strip()
+    if len(s) < 4:
+        return
+    note = ""
+    if UUID_RE.fullmatch(s.decode("latin-1")) or MAC_RE.fullmatch(s.decode("latin-1")):
+        return  # identifiers, not encoded bytes
+    if re.fullmatch(rb"(?:\\x[0-9a-fA-F]{2})+", s):
+        s, note = s.replace(b"\\x", b""), "\\x form"
+    elif re.fullmatch(rb"0x[0-9a-fA-F]{1,2}(?:[\s,]+0x[0-9a-fA-F]{1,2})+[\s,]*", s):
+        yield "hex", bytes(int(t, 16) for t in re.findall(rb"0x([0-9a-fA-F]{1,2})", s)), "0x list"
+        return
+    else:
+        if s[:2].lower() == b"0x":
+            s = s[2:]
+        toks = re.split(rb"[\s:,-]+", s)
+        if any(len(t) % 2 for t in toks):  # "0000000 66 6c" is a dump with offsets, not hex
+            return
+        s = b"".join(toks)
+    if len(s) % 2 or not re.fullmatch(rb"[0-9a-fA-F]+", s):
+        return
+    yield "hex", bytes.fromhex(s.decode()), note
+
+
+DUMP_LINE = re.compile(rb"\s*([0-9a-fA-F]{4,16})(:?)(?:\s+(.*))?")
+
+
+def d_dump(b):
+    """xxd, hexdump, hexdump -C and od dumps back to bytes. Offsets must run on
+    from 0 (hex, or octal for od), which keeps ordinary hex text out."""
+    lines = [ln for ln in b.splitlines() if ln.strip()]
+    if lines:
+        for radix in (16, 8):
+            r = dump_rows(lines, radix)
+            if r:
+                yield r
+                return
+
+
+WORD_DUMPS = ("od", "od -x", "hexdump")
+
+
+def dump_rows(lines, radix):
+    out, prev, star, kind, end = bytearray(), b"", False, "xxd", None
+    for ln in lines:
+        if ln.strip() == b"*":  # repeat the previous row up to the next offset
+            star = True
+            continue
+        m = DUMP_LINE.fullmatch(ln)
+        if not m:
+            return None
+        try:
+            off = int(m.group(1), radix)
+        except ValueError:
+            return None
+        if star:
+            gap = off - len(out)
+            if not prev or gap < 0 or gap % len(prev):
+                return None
+            out += prev * (gap // len(prev))
+            star = False
+        rest = (m.group(3) or b"").rstrip()
+        if not rest:  # closing offset-only line: the true length (word formats pad odd input)
+            if not (off == len(out) or (off == len(out) - 1 and kind in WORD_DUMPS)):
+                return None
+            end = off
+            continue
+        if off != len(out) or end is not None:
+            return None
+        if rest.endswith(b"|") and b"|" in rest[:-1]:
+            hexpart, kind = rest[:rest.index(b"|")], "hexdump -C"
+        elif rest.endswith(b"<") and b">" in rest:
+            hexpart, kind = rest[:rest.index(b">")], "od"
+        else:
+            hexpart = rest.split(b"  ")[0]  # xxd: two spaces before the text column
+        toks = hexpart.split()
+        if not toks:
+            return None
+        if radix == 8 and all(re.fullmatch(rb"[0-3][0-7]{2}", t) for t in toks):
+            row, kind = bytes(int(t, 8) for t in toks), "od -b"
+        elif radix == 8 and all(re.fullmatch(rb"[01][0-7]{5}", t) for t in toks):
+            row, kind = b"".join(int(t, 8).to_bytes(2, "little") for t in toks), "od"  # od's default
+        elif not (all(len(t) in (2, 4, 8, 16) for t in toks[:-1]) and len(toks[-1]) % 2 == 0
+                  and len(toks[-1]) <= 16 and all(re.fullmatch(rb"[0-9a-fA-F]+", t) for t in toks)):
+            return None  # the last group of a short row can be narrower than xxd -g
+        elif not m.group(2) and all(len(t) == 4 for t in toks):
+            # no colon: od -x / plain hexdump, little-endian 16-bit words
+            row = bytes.fromhex(b"".join(toks).decode())
+            row = b"".join(row[i + 1:i + 2] + row[i:i + 1] for i in range(0, len(row), 2))
+            kind = "od -x" if radix == 8 else "hexdump"
+        else:
+            row = bytes.fromhex(b"".join(toks).decode())
+            kind = "od -t x1" if radix == 8 else kind
+        prev = row
+        out += row
+    if end is not None:
+        del out[end:]
+    return ("dump", bytes(out), kind) if out else None
+
+
+def d_binary(b):
+    groups = b.split()
+    if not groups or any(g.strip(b"01") for g in groups):
+        return
+    if len(groups) > 1 and all(len(g) <= 8 for g in groups):
+        yield "binary", bytes(int(g, 2) for g in groups), ""
+        return
+    s = b"".join(groups)
+    if len(s) >= 16 and len(s) % 8 == 0:
+        yield "binary", int(s, 2).to_bytes(len(s) // 8, "big"), ""
+
+
+def d_decimal(b):
+    toks = re.split(rb"[\s,;]+", b.strip())
+    if len(toks) < 3 or not all(t.isdigit() and len(t) <= 3 for t in toks):
+        return
+    vals = [int(t) for t in toks]
+    if max(vals) <= 255:
+        yield "decimal", bytes(vals), ""
+
+
+def d_url(b):
+    if not re.search(rb"%[0-9a-fA-F]{2}", b):
+        return
+    # + stays +: inside base64 it's data. The form-encoding reading is tried too.
+    out = urllib.parse.unquote_to_bytes(b)
+    yield "url", out, ""
+    if b"+" in b:
+        yield "url", urllib.parse.unquote_to_bytes(b.replace(b"+", b" ")), "+ as space"
+
+
+def d_html(b):
+    if not re.search(rb"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,30});", b):
+        return
+    s = b.decode("utf-8")
+    yield "html entities", html.unescape(s).encode("utf-8", "replace"), ""
+
+
+ESC_HINT = re.compile(rb"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]{1,6}\}|U[0-9a-fA-F]{8}|[0-7]{3})")
+ESC = re.compile(rb"\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}"
+                 rb"|[0-7]{1,3}|[nrtvfab\\'\"/])")
+SIMPLE = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"v": b"\v", b"f": b"\f", b"a": b"\a",
+          b"b": b"\b", b"\\": b"\\", b"'": b"'", b'"': b'"', b"/": b"/"}
+
+
+def d_escapes(b):
+    """\\xNN, \\uNNNN (surrogate pairs joined), \\u{...}, \\UNNNNNNNN, octal and the
+    usual single letters, as written by JSON, JavaScript, Python and C."""
+    if not ESC_HINT.search(b):
+        return
+    out, pos, high = bytearray(), 0, None
+    for m in ESC.finditer(b):
+        if high is not None and m.start() != pos:
+            return
+        out += b[pos:m.start()]
+        pos = m.end()
+        e = m.group(1)
+        if e[:1] in (b"u", b"U"):
+            cp = int(e[1:].strip(b"{}"), 16)
+            if 0xD800 <= cp < 0xDC00 and high is None:
+                high = cp
+                continue
+            if high is not None:
+                if not 0xDC00 <= cp < 0xE000:
+                    return
+                cp, high = 0x10000 + ((high - 0xD800) << 10) + (cp - 0xDC00), None
+            if cp > 0x10FFFF or 0xD800 <= cp < 0xE000:
+                return
+            out += chr(cp).encode()
+        elif high is not None:
+            return
+        elif e[:1] == b"x":
+            out.append(int(e[1:], 16))
+        elif e[:1].isdigit():
+            v = int(e, 8)
+            if v > 255:
+                return
+            out.append(v)
+        else:
+            out += SIMPLE[e]
+    if high is not None:
+        return
+    out += b[pos:]
+    yield "escapes", bytes(out), ""
+
+
+def d_qp(b):
+    if not re.search(rb"=[0-9A-F]{2}", b) or re.search(rb"=(?![0-9A-Fa-f]{2}|\r?\n)", b):
+        return
+    yield "quoted-printable", quopri.decodestring(b), ""
+
+
+MORSE = dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --.. ----- .---- ..--- ...-- ....- ..... -.... --... ---.. ----. .-.-.- --..-- ..--.. -.-.-- "
+    "-..-. -.--. -.--.- .-... ---... -.-.-. -...- .-.-. -....- ..--.- .-..-. .--.-. .----.".split(),
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,?!/()&:;=+-_\"@'"))
+
+
+def d_morse(b):
+    s = b.strip().replace(b"_", b"-")
+    if not re.fullmatch(rb"[.\-/|\s]+", s) or b"." not in s or b"-" not in s or not re.search(rb"\s", s):
+        return
+    words = []
+    for w in re.split(rb"\s*[/|]\s*|\s{3,}|\s*\n\s*", s):
+        letters = []
+        for code in w.split():
+            ch = MORSE.get(code.decode())
+            if ch is None:
+                return
+            letters.append(ch)
+        if letters:
+            words.append("".join(letters))
+    if words:
+        yield "morse", " ".join(words).encode(), ""
+
+
+def d_wrapper(b):
+    """Strip what wraps an encoded value: data: URIs, Basic/Bearer auth,
+    powershell -EncodedCommand."""
+    s = as_text(b)
+    if s is None or len(b) > 1 << 20:
+        return
+    s = s.strip()
+    m = re.fullmatch(r"(?is)data:([\w.+/-]*)((?:;[\w.=-]+)*?)(;base64)?,(.*)", s)
+    if m:
+        mime = m.group(1) or "text/plain"
+        if m.group(3):
+            yield "data URI", m.group(4).encode(), mime
+        else:
+            yield "data URI", urllib.parse.unquote_to_bytes(m.group(4)), mime
+        return
+    m = re.fullmatch(r"(?i)(?:(?:proxy-)?authorization:\s*)?(basic|bearer)\s+(\S+)", s)
+    if m:
+        yield f"{m.group(1).capitalize()} auth", m.group(2).encode(), ""
+        return
+    m = re.search(r"(?i)(?:^|\s)-e(?:c|n[a-z]*)?\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})[\"']?(?:\s|$)", s)
+    if m and re.search(r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b", s):
+        yield "powershell -enc", m.group(1).encode(), ""
+
+
+def d_utf16(b):
+    if len(b) < 4:
+        return
+    half = len(b) // 2
+    if b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        enc = "utf-16"
+    elif b[1::2].count(0) >= 0.9 * half and b[0::2].count(0) < 0.1 * half:
+        enc = "utf-16-le"
+    elif b[0::2].count(0) >= 0.9 * half and b[1::2].count(0) < 0.1 * half:
+        enc = "utf-16-be"
+    else:
+        return
+    yield enc.upper().replace("-LE", "LE").replace("-BE", "BE"), b[:len(b) // 2 * 2].decode(enc).encode("utf-8"), ""
+
+
+class TooBig(Exception):
+    pass
+
+
+def bounded(factory, data, more):
+    """Run a decompressor with an output cap; multi-member streams continue
+    while more(unused) says the leftover starts another member."""
+    out = bytearray()
+    note = ""
+    while data:
+        d = factory()
+        out += d.decompress(data, MAX_OUT + 1 - len(out))
+        if len(out) > MAX_OUT:
+            raise TooBig
+        if not d.eof:
+            note = "truncated input"
+            break
+        data = d.unused_data
+        if data and not more(data):
+            note = f"{len(data)} trailing bytes ignored"
+            break
+    return bytes(out), note
+
+
+TOO_BIG = []  # formats whose output passed MAX_OUT, for the result notes
+
+
+def compressor(name, test, factory, more=lambda u: False):
+    def dec(b):
+        if not test(b):
+            return
+        try:
+            out, note = bounded(factory, b, more)
+        except TooBig:
+            TOO_BIG.append(name)
+            return
+        if out:
+            yield name, out, note
+    return dec
+
+
+d_gzip = compressor("gzip", lambda b: b[:2] == b"\x1f\x8b", lambda: zlib.decompressobj(31),
+                    lambda u: u[:2] == b"\x1f\x8b")
+d_zlib = compressor("zlib", lambda b: len(b) > 2 and b[0] & 0x0F == 8 and b[0] >> 4 <= 7
+                    and (b[0] << 8 | b[1]) % 31 == 0, lambda: zlib.decompressobj(15))
+d_bzip2 = compressor("bzip2", lambda b: re.match(rb"BZh[1-9]", b), bz2.BZ2Decompressor,
+                     lambda u: re.match(rb"BZh[1-9]", u))
+d_xz = compressor("xz", lambda b: b[:6] == b"\xfd7zXZ\x00" or b[:3] == b"\x5d\x00\x00",
+                  lzma.LZMADecompressor)
+d_zstd = compressor("zstd", lambda b: zstd and b[:4] == b"\x28\xb5\x2f\xfd",
+                    lambda: zstd.ZstdDecompressor())
+
+
+def d_inflate(b):
+    """Raw deflate has no header (SAML redirect binding, some cookies): only tried
+    on bytes nothing else claims, and only a clean, complete stream counts."""
+    if len(b) < 4 or magic(b) or as_text(b) is not None:
+        return
+    d = zlib.decompressobj(-15)
+    out = d.decompress(b, MAX_OUT + 1)
+    if d.eof and not d.unused_data and 0 < len(out) <= MAX_OUT:
+        yield "raw deflate", out, ""
+
+
+def d_tar(b):
+    if b[257:262] != b"ustar":
+        return
+    with tarfile.open(fileobj=io.BytesIO(b), mode="r:") as tf:
+        files = []
+        for m in tf:  # in memory only: member names never touch the filesystem
+            if m.isfile():
+                files.append(m)
+            if len(files) > 1:
+                return
+        if len(files) == 1 and files[0].size <= MAX_OUT:
+            yield "tar", tf.extractfile(files[0]).read(), files[0].name
+
+
+def d_zip(b):
+    if b[:4] != b"PK\x03\x04":
+        return
+    with zipfile.ZipFile(io.BytesIO(b)) as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        if len(infos) != 1 or infos[0].flag_bits & 1 or infos[0].file_size > MAX_OUT:
+            return
+        with zf.open(infos[0]) as f:
+            out = f.read(MAX_OUT + 1)  # the size in the header can lie
+        if len(out) <= MAX_OUT:
+            yield "zip", out, infos[0].filename
+
+
+STRUCTURAL = [d_wrapper, d_dump, d_hex, d_base64, d_base32, d_binary, d_decimal, d_url, d_html,
+              d_escapes, d_qp, d_morse, d_base58, d_base85, d_gzip, d_zlib, d_bzip2, d_xz, d_zstd,
+              d_tar, d_zip, d_utf16, d_inflate]
+BINARY_ONLY = [d_utf16, d_zlib, d_inflate]  # what can turn unreadable bytes into readable ones
+# Strict enough that "this then decodes" is evidence for a rot/reverse step before it.
+LOOKAHEAD = [d_dump, d_hex, d_base64, d_base32, d_binary, d_url, d_escapes, d_morse]
+
+
+# ---------- ciphers: always "decode", so they need the result to read better ----------
+def shift(s, k):
+    return "".join(chr((ord(c) - 97 + k) % 26 + 97) if "a" <= c <= "z" else
+                   chr((ord(c) - 65 + k) % 26 + 65) if "A" <= c <= "Z" else c for c in s)
+
+
+def rot47(s):
+    return "".join(chr(33 + (ord(c) - 33 + 47) % 94) if 33 <= ord(c) <= 126 else c for c in s)
+
+
+def xor_best(b):
+    """Single-byte XOR key that turns the bytes into English, or None."""
+    if len(b) < 12:
+        return None
+    sample = b[:512]
+    best = None
+    for k in range(1, 256):
+        t = sample.translate(XOR_TABLES[k])
+        if len(t.translate(None, PRINTABLE)) > len(t) // 50:
+            continue
+        sc = english(t.decode("latin-1"))
+        if sc >= 0.6 and (best is None or sc > best[0]):
+            best = (sc, k)
+    return best and best[1]
+
+
+XOR_TABLES = [bytes(i ^ k for i in range(256)) for k in range(256)]
+
+
+def ciphers(s, b):
+    """rot13/Caesar, rot47, reversal and single-byte XOR, as (name, bytes, note):
+    kept when the result reads clearly more like English, or when it then
+    decodes cleanly (rot13'd base64, reversed hex)."""
+    base = english(s)
+
+    def better(t):
+        e = english(t)
+        return e >= 0.4 and e - base >= 0.3
+
+    head = s[:4096]  # keys are chosen on a sample, applied to the whole text
+    if sum(1 for c in head if c.isascii() and c.isalpha()) >= 8:
+        k = max(range(1, 26), key=lambda k: english(shift(head, k)))
+        if better(shift(head, k)):
+            yield ("rot13" if k == 13 else f"rot{26 - k} (Caesar)"), shift(s, k).encode(), "reads as English"
+            return
+    for name, fn in (("rot13", lambda x: shift(x, 13)), ("rot47", rot47), ("reverse", lambda x: x[::-1])):
+        if fn(head) == head:
+            continue
+        if better(fn(head)):
+            yield name, fn(s).encode(), "reads as English"
+        else:
+            t = fn(s).encode()
+            if any(acceptable(o) for _, o, _ in structural(t, LOOKAHEAD)):
+                yield name, t, "then decodes"
+    k = xor_best(b)
+    if k:
+        t = b.translate(XOR_TABLES[k])
+        if english(t.decode("latin-1")) - base >= 0.3:
+            yield f"xor 0x{k:02x}", t, "key guessed, reads as English"
+
+
+def structural(b, decoders=STRUCTURAL):
+    for fn in decoders:
+        try:
+            yield from fn(b)
+        except DECODE_ERRORS:
+            pass
+
+
+def acceptable(out):
+    """A decode counts if it gives text that looks like words or code, a known
+    file type, or bytes one more binary step makes readable (UTF-16, deflate, XOR)."""
+    if not out:
+        return False
+    s = as_text(out)
+    if s is not None:
+        return len(s.strip()) >= 2 and wordish(s) >= 0.6
+    if magic(out):
+        return True
+    for _, o, _ in structural(out, BINARY_ONLY):
+        if as_text(o) is not None or magic(o):
+            return True
+    return xor_best(out) is not None
+
+
+def weak_binary(b):
+    """Valid hex/base64/base32 of bytes that aren't text: shown as binary only when
+    the form itself is evidence (a-f letters, padding, + or /), so a random password
+    isn't 'decoded' into noise."""
+    s = b.strip()
+    if len(s) < 8:
+        return
+    for r in structural(b, [d_dump]):  # offsets that run on are evidence enough
+        yield r
+        return
+    if re.search(rb"[a-fA-F]", s) or s[:2].lower() in (b"0x", b"\\x") or re.search(rb"[\s:]", s.strip()):
+        for r in structural(b, [d_hex]):
+            yield r
+            return
+    if re.search(rb"[=+/]", s):
+        for r in structural(b, [d_base64, d_base32]):
+            yield r
+            return
+
+
+# ---------- search ----------
+class Result:
+    def __init__(self, score, steps, data):
+        self.score, self.steps, self.data = score, steps, data  # steps: [(name, note, bytes)]
+
+    def __lt__(self, other):  # compare on score only: never fall through to the bytes
+        return self.score < other.score
+
+
+def quality(b):
+    s = as_text(b)
+    if s is None:
+        return 0.6 if magic(b) else 0.05
+    q = 0.4 + 0.4 * english(s) + 0.2 * wordish(s)
+    if FLAG_RE.search(s):
+        q += 1.0
+    if tokens(s[:65536]):
+        q += 0.5
+    return q
+
+
+class Search:
+    """Depth-first over every clean decode, memoised on content, keeping the chain
+    whose end reads best. A decode has to be accepted to be followed, so the tree
+    stays narrow; MAX_NODES caps it anyway."""
+
+    def __init__(self):
+        self.memo = {}
+        self.nodes = 0
+
+    def children(self, b):
+        """[(name, note, output, structural, leaf)]"""
+        kids, seen = [], {b}
+        s = as_text(b)
+        if s is not None and (JWT_RE.fullmatch(s.strip()) or FLASK_RE.fullmatch(s.strip())) and tokens(s):
+            return kids  # a token is an answer, not a layer
+        for name, out, note in structural(b):
+            if out not in seen and acceptable(out):
+                seen.add(out)
+                kids.append((name, note, out, True, False))
+        if kids:
+            return kids
+        if s is not None and len(b) <= 1 << 20:
+            for name, out, note in ciphers(s, b):
+                if out not in seen:
+                    seen.add(out)
+                    kids.append((name, note, out, False, False))
+        elif s is None and not magic(b):
+            k = xor_best(b)
+            if k:
+                kids.append((f"xor 0x{k:02x}", "key guessed, reads as English",
+                             b.translate(XOR_TABLES[k]), False, False))
+        if not kids:
+            kids = [(n, (note + ", " if note else "") + "not text", o, True, True)
+                    for n, o, note in weak_binary(b)]
+        return kids
+
+    def best(self, b, depth):
+        key = hashlib.sha1(b).digest()
+        if key in self.memo:
+            return self.memo[key]
+        self.memo[key] = Result(quality(b), [], b)  # provisional: a cycle back here ends the chain
+        kids = []
+        if depth < MAX_DEPTH and self.nodes < MAX_NODES:
+            self.nodes += 1
+            kids = self.children(b)
+        r = self.pick(b, kids, [self.follow(k, depth) for k in kids])[0]
+        self.memo[key] = r
+        return r
+
+    @staticmethod
+    def pick(b, kids, opts):
+        """Clean decodes are always followed. rot/XOR steps always 'work', so
+        they win only by ending clearly better than where they started."""
+        own = Result(quality(b), [], b)
+        if not kids:
+            return own, []
+        opts = sorted(opts, reverse=True)
+        if not kids[0][3] and opts[0].score < own.score + CIPHER_MARGIN:
+            return own, []
+        return opts[0], opts[1:]
+
+    def follow(self, kid, depth):
+        name, note, out, bonus, leaf = kid
+        r = Result(quality(out), [], out) if leaf else self.best(out, depth + 1)
+        return Result(r.score + (STEP_BONUS if bonus else 0), [(name, note, out)] + r.steps, r.data)
+
+    def run(self, b):
+        """Best chain, plus up to three other first steps that end somewhere else."""
+        self.memo[hashlib.sha1(b).digest()] = Result(quality(b), [], b)
+        self.nodes += 1
+        kids = self.children(b)
+        top, rest = self.pick(b, kids, [self.follow(k, 0) for k in kids])
+        alts, ends = [], {top.data}
+        for o in rest:
+            if o.data not in ends:
+                ends.add(o.data)
+                alts.append(o)
+        return top, alts[:3]
+
+
+def decode(b):
+    TOO_BIG.clear()
+    root = normalize(b)
+    res, alts = Search().run(root)
+    return root, res, alts
+
+
+def normalize(b):
+    """Trim the whitespace and matching quotes a copy-paste brings along."""
+    if as_text(b) is None:
+        return b
+    s = b.strip()
+    if len(s) >= 2 and s[:1] == s[-1:] and s[:1] in (b'"', b"'", b"`") and b"\n" not in s:
+        s = s[1:-1].strip()
+    return s
+
+
+# ---------- output ----------
+def chain(steps):
+    return " > ".join(n + (f": {safe(note, 40)}" if n in ("tar", "zip") else "") for n, note, _ in steps)
+
+
+def hexdump(b, rows=8):
+    lines = []
+    for i in range(0, min(len(b), rows * 16), 16):
+        row = b[i:i + 16]
+        hx = " ".join(row[j:j + 2].hex() for j in range(0, len(row), 2))
+        txt = "".join(chr(c) if 0x20 <= c < 0x7F else "." for c in row)
+        lines.append(f"  {i:08x}: {hx:<39}  {txt}")
+    if len(b) > rows * 16:
+        lines.append(col(f"  ... {len(b) - rows * 16:,} more bytes", "2"))
+    return "\n".join(lines)
+
+
+def charset(t):
+    """The alphabet a string is drawn from: the first thing to look at by hand."""
+    parts = [n for n, f in (("digits", str.isdigit), ("lower", str.islower), ("upper", str.isupper)) if any(f(c) for c in t)]
+    if parts == ["digits"] or set(t.lower()) <= set("0123456789abcdef"):
+        parts = ["hex digits"] if not t.isdigit() else parts
+    other = "".join(sorted({c for c in t if not c.isalnum()}))
+    if other:
+        parts.append("symbols " + safe(repr(other)[1:-1], 30))
+    return f"{len(t):,} chars, {len(set(t))} distinct: " + ", ".join(parts)
+
+
+def notes_for(b, steps):
+    """What the result is, as (colour, text) lines."""
+    out = []
+    s = as_text(b)
+    m = magic(b)
+    if m:
+        out.append(("36", f"{m[0]}, {len(b):,} bytes: save it with -o out.{m[1]}"))
+        if m[1] in ("tar", "zip"):
+            out.append(("2", "not one plain file inside (several, or encrypted): list it with "
+                              + ("tar tvf" if m[1] == "tar" else "unzip -l")))
+    elif s is None:
+        e = entropy(b)
+        kind = ("random-looking: key, hash, IV or ciphertext?" if e > 7.2 or (len(b) <= 64 and e >= math.log2(len(b)) - 0.5)
+                else "structured binary")
+        out.append(("36", f"binary, {len(b):,} bytes, entropy {e:.1f} bits/byte: {kind}"))
+        if len(b) in (16, 20, 32, 64) and steps and steps[-1][0] == "hex":
+            out.append(("2", f"{len(b)} bytes is a hash digest size: whathash may know it"))
+    else:
+        t = s.strip()
+        if FLAG_RE.search(s):
+            out.append(("1;32", f"flag: {safe(FLAG_RE.search(s).group(0), 120)}"))
+        if t.startswith("-----BEGIN "):
+            out.append(("36", f"PEM block: {safe(t.splitlines()[0], 60)}"))
+        if PHP_RE.match(t):
+            out.append(("33", "PHP serialized data: object injection target if it goes back to unserialize()"))
+        if re.match(r"<\?xml|<(?:saml2?p?|samlp):", t):
+            out.append(("36", "XML" + (" (SAML)" if "saml" in t[:400].lower() else "")))
+        if MAC_RE.fullmatch(t):
+            out.append(("2", "MAC address"))
+        u = UUID_RE.fullmatch(t)
+        if u:
+            out.append(("2", f"UUID version {u.group(1)}" + (": v1 leaks time and MAC, v4 is random" if u.group(1) in "14" else "")))
+        if HASH_RE.fullmatch(t):
+            out.append(("2", "looks like a hash, not an encoding: whathash " + safe(t, 40)))
+    if TOO_BIG:
+        out.append(("33", f"{', '.join(sorted(set(TOO_BIG)))} output passed {MAX_OUT >> 20} MiB and was not unpacked"))
+    return out
+
+
+def jwt_view(j, now):
+    print(col(f"  {'JWT' if j['type'] == 'jwt' else 'Flask session cookie'}", "1"))
+    if j["type"] == "jwt":
+        print(f"  {col('header', '2')}   {show_text(json.dumps(j['header'], ensure_ascii=False))}")
+        if j["jwe"]:
+            print(f"  {col('payload', '2')}  (encrypted)")
+        elif isinstance(j["payload"], str):
+            print(f"  {col('payload', '2')}  {show_text(j['payload'])}")
+        else:
+            body = json.dumps(j["payload"], indent=2, ensure_ascii=False)
+            print(f"  {col('payload', '2')}  " + show_text(body).replace("\n", "\n           "))
+            if isinstance(j["payload"], dict):
+                for k in ("iat", "nbf", "exp", "auth_time"):
+                    v = j["payload"].get(k)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        print(f"  {col(k.ljust(8), '2')} {when(v, now)}")
+        if not j["jwe"]:
+            print(f"  {col('sig', '2')}      {j['signature_bytes']} bytes")
+        for level, msg in jwt_findings(j, now):
+            c = {"bad": "1;31", "warn": "33", "info": "2"}[level]
+            print(col(f"  {'!' if level != 'info' else '-'} {msg}", c))
+    else:
+        body = json.dumps(j["payload"], indent=2, ensure_ascii=False)
+        print(f"  {col('payload', '2')}  " + show_text(body).replace("\n", "\n           "))
+        print(f"  {col('signed', '2')}   {when(j['timestamp'], now)}")
+        print(col("  - signed, not encrypted: anyone can read it. Forging needs the SECRET_KEY:", "2"))
+        print(col(f"    flask-unsign --unsign --cookie '{safe(j['token'], 200)}'", "2"))
+
+
+def jwt_json(j, now):
+    d = dict(j)
+    if j["type"] == "jwt":
+        d["findings"] = [m for _, m in jwt_findings(j, now)]
+    return json.dumps(d, ensure_ascii=False)
+
+
+def show(root, res, alts, src):
+    now = time.time()
+    b, steps = res.data, res.steps
+    s = as_text(b)
+    toks = tokens(s) if s is not None else []
+    head = f"{safe(src, 50)}, " if src else ""
+    layers = f", {len(steps)} layer{'s' if len(steps) != 1 else ''}" if steps else ""
+    print(col(f"{head}{len(root):,} bytes in{layers}", "1"))
+    for i, (name, note, out) in enumerate(steps, 1):
+        what = "text" if as_text(out) is not None else (magic(out) or ("binary",))[0]
+        extra = f"  ({safe(note, 50)})" if note else ""
+        print(f"  {col(str(i).rjust(2), '2')} {col(name.ljust(16), '1;32')} {len(out):>9,} bytes  {col(what, '2')}{extra}")
+    if not steps and not toks:
+        print(col("  no encoding found: nothing decoded cleanly to text or a known file type", "33"))
+        if s is not None:
+            print(col(f"  {charset(s.strip())}", "2"))
+        for c, n in notes_for(b, steps):
+            print(col(f"  {n}", c))
+        if s is None:
+            print(hexdump(b))
+        return
+    for j in toks[:5]:
+        jwt_view(j, now)
+    if toks and (not steps or len(s.strip()) == len(toks[0]["token"])):
+        return
+    print(col("result", "1"))
+    if s is not None:
+        text = b[:SHOW_BYTES].decode("utf-8", "replace")
+        print(show_text(text.rstrip("\n")))
+        if len(b) > SHOW_BYTES:
+            print(col(f"... {len(b) - SHOW_BYTES:,} more bytes: pipe it or use -o FILE", "2"))
+    else:
+        print(hexdump(b))
+    for c, n in notes_for(b, steps):
+        print(col(f"  {n}", c))
+    for a in alts:
+        print(col(f"  also possible: {chain(a.steps)} -> {esc(a.data, 60)}", "2"))
+
+
+# ---------- modes ----------
+def read_input(args):
+    if not args or args == ["-"]:
+        if sys.stdin.isatty():
+            return None, None
+        data = sys.stdin.buffer.read(MAX_IN + 1)
+        src = ""
+    elif len(args) == 1 and os.path.isfile(args[0]):
+        try:
+            with open(args[0], "rb") as f:
+                data = f.read(MAX_IN + 1)
+        except OSError as e:
+            die(f"{safe(args[0])}: {e.strerror}")
+        src = args[0]
+    else:
+        data = " ".join(args).encode("utf-8", "surrogateescape")
+        src = ""
+    if len(data) > MAX_IN:
+        die(f"input over {MAX_IN >> 20} MiB")
+    if not data.strip():
+        die("empty input")
+    return data, src
+
+
+def single(args, outfile, quiet):
+    data, src = read_input(args)
+    if data is None:
+        print(__doc__.strip())
+        return 0
+    root, res, alts = decode(data)
+    s = as_text(res.data)
+    toks = tokens(s) if s is not None else []
+    ok = bool(res.steps or toks)
+    now = time.time()
+    if toks and (not res.steps or len(s.strip()) == len(toks[0]["token"])):
+        payload = ("\n".join(jwt_json(j, now) for j in toks) + "\n").encode()
+    else:
+        payload = res.data
+    if TTY:
+        show(root, res, alts, src)
+    elif not ok and not quiet:
+        warn("no encoding found")
+    elif ok:
+        if not quiet:
+            warn(chain(res.steps) or "token")
+        if not outfile:
+            sys.stdout.buffer.write(payload)
+            sys.stdout.buffer.flush()
+    if outfile and not ok:
+        warn("nothing decoded, nothing written")
+    if ok and outfile:
+        try:
+            with open(outfile, "xb") as f:
+                f.write(payload)
+        except FileExistsError:
+            die(f"{safe(outfile)} exists, not overwriting")
+        except OSError as e:
+            die(f"{safe(outfile)}: {e.strerror}")
+        if TTY:
+            print(col(f"  wrote {len(payload):,} bytes to {safe(outfile)}", "2"))
+    return 0 if ok else 1
+
+
+def lines_mode(quiet):
+    if sys.stdin.isatty():
+        die("-l reads inputs from stdin, one per line")
+    data = sys.stdin.buffer.read(MAX_IN + 1)
+    if len(data) > MAX_IN:
+        die(f"input over {MAX_IN >> 20} MiB")
+    any_ok = False
+    now = time.time()
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        root, res, _ = decode(line)
+        s = as_text(res.data)
+        toks = tokens(s) if s is not None else []
+        if res.steps or toks:
+            any_ok = True
+        if toks and (not res.steps or len(s.strip()) == len(toks[0]["token"])):
+            cell = jwt_json(toks[0], now)  # JSON escapes tabs and newlines itself
+        else:
+            cell = esc(res.data) if res.steps else ""
+        layers = chain(res.steps) or ("token" if toks else "-")
+        if TTY:
+            print(f"{col(esc(root, 40).ljust(40), '2')}  {col(layers, '1;32' if layers != '-' else '2')}  "
+                  f"{safe(cell, 200)}")
+        else:
+            print("\t".join([esc(root), layers, cell]))
+    return 0 if any_ok else 1
+
+
+# ---------- selftest ----------
+def selftest():
+    import subprocess
+    import tempfile
+    text = b"The password is dtR173fZKb0RRsDFSGsg2RWnpNVj3qRr\n"
+    b64 = base64.b64encode
+    rot = lambda b: shift(b.decode(), 13).encode()
+
+    def xxd(b):
+        rows = []
+        for i in range(0, len(b), 16):
+            r = b[i:i + 16]
+            hx = " ".join(r[j:j + 2].hex() for j in range(0, len(r), 2))
+            rows.append(f"{i:08x}: {hx:<39}  {''.join(chr(c) if 32 <= c < 127 else '.' for c in r)}")
+        return ("\n".join(rows) + "\n").encode()
+
+    def tar1(name, b):
+        bio = io.BytesIO()
+        with tarfile.open(fileobj=bio, mode="w") as tf:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(b)
+            tf.addfile(ti, io.BytesIO(b))
+        return bio.getvalue()
+
+    import gzip
+    bandit12 = xxd(gzip.compress(bz2.compress(tar1("data5.bin", tar1("data6.bin", bz2.compress(
+        tar1("data8.bin", gzip.compress(text))))))))
+    jhead = base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').rstrip(b"=").decode()
+    jbody = base64.urlsafe_b64encode(b'{"user":"admin","exp":1600000000}').rstrip(b"=").decode()
+    jwt_none = f"{jhead}.{jbody}."
+    hs = base64.urlsafe_b64encode(b'{"alg":"HS256","kid":"1"}').rstrip(b"=").decode()
+    jwt_hs = f"{hs}.{jbody}.{base64.urlsafe_b64encode(bytes(32)).rstrip(b'=').decode()}"
+    flask = "." + ".".join(base64.urlsafe_b64encode(x).rstrip(b"=").decode() for x in (
+        zlib.compress(b'{"logged_in":true,"username":"guest"}'), b"\x67\x5a\x1b\x00", bytes(20)))
+    ps = "powershell -nop -enc " + base64.b64encode("whoami /all".encode("utf-16-le")).decode()
+    xored = bytes(c ^ 0x42 for c in b"the flag is in the secret file here")
+    onion = b"look under the rug"
+    for _ in range(40):
+        onion = b64(onion)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bfile = os.path.join(tmp, "data.hex")
+        with open(bfile, "wb") as f:
+            f.write(bandit12)
+        exists = os.path.join(tmp, "exists")
+        open(exists, "w").close()
+        cases = [  # (args, stdin, exit, expected stdout: exact if bytes, else substring str)
+            ([b64(text).decode()], b"", 0, text),
+            ([], b64(text) + b"\n", 0, text),
+            ([], rot(text), 0, text.strip()),
+            ([], b64(rot(text)), 0, text),
+            ([], rot(b64(text)), 0, text),
+            ([bfile], b"", 0, text),
+            ([], text.hex().encode(), 0, text),
+            ([], b"\\x54\\x68\\x65 password", 0, b"The password"),
+            ([], b" ".join(str(c).encode() for c in b"hi there"), 0, b"hi there"),
+            ([], b"%2553GVsbG8gd29ybGQ%253D", 0, b"Hello world"),
+            ([], b"SGVsbG8gd29ybGQ" + b"\n", 0, b"Hello world"),
+            ([], b"SGk/IHllcz8gb2s+Pz8=".replace(b"+", b" "), 0, b"Hi? yes? ok>??"),
+            ([], base64.b32encode(b"base32 here"), 0, b"base32 here"),
+            ([], base64.b85encode(b"base85 text here"), 0, b"base85 text here"),
+            ([], b"&lt;script&gt;alert(1)&lt;/script&gt;", 0, b"<script>alert(1)</script>"),
+            ([], b"\\u003cimg src=x\\u003e \\ud83d\\ude00", 0, "<img src=x> \U0001F600".encode()),
+            ([], b".... . .-.. .-.. --- / .-- --- .-. .-.. -..", 0, b"HELLO WORLD"),
+            ([], b"01101000 01101001 00100001", 0, b"hi!"),
+            ([], b"Wkh txlfn eurzq ira mxpsv ryhu wkh odcb grj", 0, b"The quick brown fox jumps over the lazy dog"),
+            ([], b64(xored), 0, b"the flag is in the secret file here"),
+            ([], onion, 0, b"look under the rug"),
+            ([], ("Authorization: Basic " + b64(b"admin:hunter2").decode()).encode(), 0, b"admin:hunter2"),
+            ([], b"data:text/plain;base64," + b64(b"inline data"), 0, b"inline data"),
+            ([], ps.encode(), 0, b"whoami /all"),
+            ([], b64(b"flag{b4se64_layers}".hex().encode()), 0, b"flag{b4se64_layers}"),
+            ([], b64(zlib.compress(b"zlib inside base64")), 0, b"zlib inside base64"),
+            ([], b64(zlib.compress(b"<samlp:AuthnRequest ID='x'/>")[2:-4]), 0, b"<samlp:AuthnRequest ID='x'/>"),
+            ([], b"dtR173fZKb0RRsDFSGsg2RWnpNVj3qRr", 1, b""),
+            ([], b"hello world, nothing to see", 1, b""),
+            ([], b"550e8400-e29b-41d4-a716-446655440000", 1, b""),
+            ([], b"00:1a:2b:3c:4d:5e", 1, b""),
+            ([], b'0000000 066146 063541 067573 062144 000175\n0000011\n', 0, b"flag{odd}"),  # od
+            ([], b'0000000 146 154 141 147 173 157 144 144 175\n0000011\n', 0, b"flag{odd}"),  # od -b
+            ([], b'0000000 6c66 6761 6f7b 6464 007d               \n0000009\n', 0, b"flag{odd}"),  # hexdump
+            ([], b'00000000: 666c61677b6f6464 7d                flag{odd}\n', 0, b"flag{odd}"),  # xxd -g8
+            ([], b"5f4dcc3b5aa765d61d8327deb882cf99", 0, bytes.fromhex("5f4dcc3b5aa765d61d8327deb882cf99")),
+            ([jwt_none], b"", 0, '"alg": "none"'),
+            ([], jwt_hs.encode(), 0, "hashcat -m 16500"),
+            ([], ("Cookie: session=" + flask).encode(), 0, '"type": "flask"'),
+            ([], b64(b"a long enough line of text \x1b[2J with one escape in it"), 0,
+             b"a long enough line of text \x1b[2J with one escape in it"),
+            (["-o", exists, "SGVsbG8gd29ybGQ="], b"", 2, b""),
+            (["--bogus"], b"", 2, b""),
+            (["-l"], b64(b"one line") + b"\nnot encoded\n" + b"%41%42%43\n", 0,
+             b64(b"one line") + b"\tbase64\tone line\nnot encoded\t-\t\n%41%42%43\turl\tABC\n"),
+        ]
+        env = dict(os.environ, NO_COLOR="1")
+        fails = 0
+        for args, stdin, code, want in cases:
+            r = subprocess.run([sys.executable, os.path.abspath(__file__), "-q"] + args, input=stdin,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            got = r.stdout
+            ok = r.returncode == code and (got == want if isinstance(want, bytes) else want in got.decode("utf-8", "replace"))
+            if not ok:
+                print(f"FAIL {esc(' '.join(args).encode() or stdin, 70)}: exit {r.returncode} (want {code})\n"
+                      f"     out {got[:200]!r}\n     err {r.stderr[:200]!r}")
+                fails += 1
+    print(f"{len(cases)} cases, {fails} failures")
+    return 1 if fails else 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if args[:1] == ["--selftest"]:
+        return selftest()
+    quiet, outfile, lines, rest = False, None, False, []
+    it = iter(args)
+    for a in it:
+        if a == "--":
+            rest += list(it)
+            break
+        if a in ("-q", "--quiet"):
+            quiet = True
+        elif a in ("-l", "--lines"):
+            lines = True
+        elif a in ("-o", "--output"):
+            outfile = next(it, None)
+            if not outfile:
+                die("-o needs a file name")
+        elif re.fullmatch(r"--?[A-Za-z][\w-]*", a):  # Morse and other data may start with -
+            die(f"unknown option {safe(a)} (try --help)")
+        else:
+            rest.append(a)
+    if lines:
+        if rest or outfile:
+            die("-l reads stdin and takes no other input or -o")
+        return lines_mode(quiet)
+    return single(rest, outfile, quiet)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:  # whatenc ... | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

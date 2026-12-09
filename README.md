@@ -24,6 +24,7 @@ To remove a tool, delete it from `~/.local/bin`.
 | [`whatnum`](#whatnum) | Python 3 | Python 3.6+, nothing else | Hashcat masks for mobile phone number formats, by country |
 | [`whathash`](#whathash) | Python 3 | Python 3.7+, optional `hashcat` | Identify a hash, get the hashcat mode, john format and a ready command |
 | [`whatnet`](#whatnet) | Python 3 | Python 3.7+, nothing else | Subnet calculator, range to CIDR, merges, host lists and scope checks |
+| [`whatenc`](#whatenc) | Python 3 | Python 3.7+, nothing else (zstd needs 3.14) | Peel encoding layers (base64, hex, URL, rot13, gzip ...) and decode JWTs and Flask cookies |
 
 No pip installs: the Python tools use the standard library only.
 
@@ -126,6 +127,44 @@ Piped output is TSV for lookups (input, network, netmask, first, last, broadcast
 Exit status: 0 ok (scope check: at least one target in scope), 1 nothing in scope, 2 bad input.
 
 Needs: Python 3.7+, standard library only.
+
+### whatenc
+
+"What encoding is this?" Give it a string, a file or a pipe and it peels layers until something readable is left: an offline, scriptable version of CyberChef's Magic, for puzzle files and for the tokens and cookies that turn up during web testing.
+
+```bash
+whatenc VGhlIHBhc3N3b3JkIGlz...          # base64, then whatever is under it
+whatenc data.txt                         # one argument naming a file reads that file
+whatenc data.hex -o out                  # xxd dump > gzip > bzip2 > tar ... and save the result
+whatenc eyJhbGciOiJIUzI1NiJ9...          # JWT: header, claims, times and findings
+whatenc 'Authorization: Basic YWRt...'   # pasted headers, Bearer tokens, data: URIs, powershell -enc
+whatenc '.eJyrVkrLz1...'                 # Flask session cookie
+cat cookies.txt | whatenc -l             # one input per line, TSV out
+```
+
+Layers it knows:
+
+- Text encodings: base64 (standard or URL-safe, padding optional, spaces that used to be `+`), base32, base58, base85, hex (with separators, `0x` or `\x`), xxd, hexdump and od dumps in their usual formats, binary, decimal byte lists, URL percent encoding, HTML entities, backslash escapes, quoted-printable, Morse and UTF-16.
+- Compression and archives: gzip, zlib, raw deflate, bzip2, xz/lzma, zstd (Python 3.14+), and tar or zip archives that hold a single file.
+- Ciphers: rot13 and other Caesar shifts, rot47, reversed text and single-byte XOR. These are tried only when nothing else decodes, and they count only if the result reads as English or decodes further.
+
+A layer counts only if it decodes cleanly and leaves text or a known file type. That keeps passwords, hashes, UUIDs and MAC addresses from being "decoded" into noise. When nothing decodes, it says which characters the input uses, which is the first thing to check by hand. A hex string that is a hash digest size gets a pointer to `whathash`.
+
+Tokens:
+
+- JWTs show the header, the claims and `iat`/`nbf`/`exp` as dates.
+- Warnings cover `alg: none`, an empty signature, expired, missing or not-yet-valid times, and `jku`/`x5u`/`jwk`/`kid` headers worth testing.
+- HS256 tokens get the hashcat mode for cracking the secret (16500). RS/ES/PS tokens get a note about algorithm confusion.
+- Encrypted JWTs (JWE) only have a readable header.
+- Flask cookies show the session data and when they were signed, with the `flask-unsign` command for testing the secret key.
+
+The results also flag things worth a second look: CTF-style flags, PEM blocks, PHP serialized data, SAML/XML, Java and .NET serialized objects, and Python pickles.
+
+Piped, it writes the decoded bytes themselves, so it fits in a pipeline, with the layer chain on stderr (`-q` hides it). JWTs and Flask cookies come out as one JSON object per token. `-l` gives TSV: input, layers, result, with tabs, newlines and control characters escaped. `-o FILE` writes the result and refuses to overwrite an existing file. Decompression stops at 64 MiB of output, so a zip bomb is reported rather than unpacked. `whatenc --selftest` runs the built-in checks.
+
+Exit status: 0 decoded, 1 nothing to decode, 2 bad input.
+
+Needs: Python 3.7+, standard library only. zstd decoding needs Python 3.14+.
 
 ## Disclaimer
 
