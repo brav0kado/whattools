@@ -37,6 +37,7 @@ whatport --help         # usage and examples for one tool
 | `whatwin` | Python 3.7+ | Windows event IDs, NTSTATUS and Kerberos codes, SIDs, RIDs and userAccountControl flags, with attack and detection notes |
 | `whatcode` | Python 3.7+, optional `curl` | HTTP status codes with testing notes, vendor codes (nginx, Cloudflare, AWS, IIS), header hints from curl output and 403 bypass requests to try |
 | `whatchmod` | Python 3.6+ | Octal and symbolic permissions both ways, chmod modes applied exactly as GNU chmod does, umask, find commands and what each mode lets people do |
+| `whatsuid` | Python 3.6+ | Triage find, ls, sudo -l, getcap and id output: what is stock, what escalates, and the lab-checked command for it, in our own words |
 | `whatwhat` | Python 3.6+ | List the installed tools and what they do |
 
 No pip installs: the Python tools use the standard library only. Every tool prints its usage with `--help` and checks itself with `--selftest`.

