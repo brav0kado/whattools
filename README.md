@@ -18,11 +18,13 @@ To remove a tool, delete it from `~/.local/bin`.
 
 ## Tools
 
-| Tool | Language | What it does |
-|---|---|---|
-| [`whatport`](#whatport) | Bash | Port and service lookup with pentest-oriented notes |
-| [`whatnum`](#whatnum) | Python 3 | Hashcat masks for mobile phone number formats, by country |
-| [`whathash`](#whathash) | Python 3 | Identify a hash, get the hashcat mode, john format and a ready command |
+| Tool | Language | Dependencies | What it does |
+|---|---|---|---|
+| [`whatport`](#whatport) | Bash | Bash 4+, optional `nmap` | Port and service lookup with pentest-oriented notes |
+| [`whatnum`](#whatnum) | Python 3 | Python 3.6+, nothing else | Hashcat masks for mobile phone number formats, by country |
+| [`whathash`](#whathash) | Python 3 | Python 3.7+, optional `hashcat` | Identify a hash, get the hashcat mode, john format and a ready command |
+
+No pip installs: the Python tools use the standard library only.
 
 ### whatport
 
@@ -39,7 +41,7 @@ whatport -s 5985      # skip the curated list, system databases only
 
 Exit status: 0 found, 1 no match, 2 bad input (invalid port, backwards range, bad regex).
 
-Needs: bash 4+. Optional: `nmap` installed, for the richer fallback data.
+Needs: bash 4+ (macOS ships 3.2, so `brew install bash` there). Optional: `nmap` installed, for the richer fallback data.
 
 ### whatnum
 
@@ -60,7 +62,7 @@ Then:
 hashcat -a 3 -m 22000 capture.hc22000 za.hcmask
 ```
 
-Needs: Python 3, standard library only.
+Needs: Python 3.6+, standard library only.
 
 ### whathash
 
@@ -89,7 +91,7 @@ Piped output is TSV (hash, mode, name, john format), one row per candidate. `wha
 
 Exit status: 0 identified, 1 nothing matched, 2 bad input.
 
-Needs: Python 3, standard library only. Optional: `hashcat`, for version-matched mode numbers.
+Needs: Python 3.7+, standard library only. Optional: `hashcat`, for version-matched mode numbers.
 
 ## Disclaimer
 
